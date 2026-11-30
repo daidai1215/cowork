@@ -1,10 +1,15 @@
 # Runtime prompt / temp artifacts
+.cowork-prompt-*.md
 .orchestra-prompt-*.md
 *.tmp
 *.bak
 *.log
 *.lock
 .registry.lock
+
+# Python bytecode cache
+__pycache__/
+*.py[cod]
 
 # Local probe evaluation outputs
 evals/results/

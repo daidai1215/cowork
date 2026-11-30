@@ -1,6 +1,6 @@
 {
   "name": "cowork-orchestrator",
   "displayName": "Cowork Lite 智能跨平台桥接规则",
-  "version": "2.2.0",
-  "description": "轻量版 Cowork 智能调度规则：4 维语义分诊、已标定子智能体探路、卡壳 2 轮自适应升级、preferences.md 偏好沉淀、新模型一次性标定协议，配普通 Neon/Carbon 与 /swarm，Astra Fast high/xhigh、Opus 强制只读、批量 <=3 并发。"
+  "version": "2.3.0",
+  "description": "轻量版 Cowork 智能调度规则（macOS/Linux Python 3 + Windows PowerShell）：4 维语义分诊、符号闭环切片、零配置自动挂图/查仓/联网、已标定子智能体探路、卡壳 2 轮自适应升级，Astra Fast high/xhigh、Opus 强制只读沙盒、批量 <=3 并发。"
 }

@@ -1,33 +1,44 @@
 # cowork (Lite)
 
-Lightweight, stateless adaptive cross-platform CLI bridge between **Antigravity (`agy`)** and **Codex CLI (`codex`)**, designed to pair cleanly with standalone **Gemini 4 Neon**, **Gemini 4 Carbon**, and **`/swarm`**.
+Lightweight, stateless adaptive cross-platform CLI bridge between **Antigravity (`agy`)** and **Codex CLI (`codex`)** across **macOS / Linux (`python3`)** and **Windows (`powershell`)**, designed to pair cleanly with standalone **Gemini 4 Neon**, **Gemini 4 Carbon**, and **`/swarm`**.
 
 ## Highlights
-- **3-Layer Adaptive Dispatch**: Zero-overhead 4D semantic triage with transparent 1-line routing card, calibrated native `research` subagent recon (`flash` = `gemini-4-hydrogen-tiered-high`, `inherit` = flagship Neon/Carbon), automatic 2-round stuck escalation with line-range slices to Astra, and human-editable `registry/preferences.md`.
-- **One-Time New-Model Calibration**: Zero daily probing; only when a new model ships, run 1 tiny empirical speed/identity check (subagent transcript `model` / CLI `"OK"` ping) + `web_search` public benchmarks and update `registry/models.json`.
-- **Host-Only & No Same-Platform CLI Hop**: Only the primary coordinator invokes Cowork (workers/subagents never call it). Inside Antigravity, never invoke Gemini via CLI — reserve Cowork for **GPT-6.2 Astra** (Codex official Fast mode `service_tier="fast"`, `high`/`xhigh`) and **Claude Opus 5.5** (forced read-only final UI screenshot review).
-- **Presets, Line Slicing & Bounded Batch (`<=3`)**: Built-in `-Preset code|math|review|ui|office|image`, `-ContextFiles "path:start-end"`, and `scripts/invoke-batch.ps1` (hard-capped at 3 concurrent tasks).
-- **Zero Overhead**: No `state.json`, no file locks, no slot leases, no telemetry, direct `CODEX_CLI_PATH` lookup, `<5s` offline smoke check (`scripts/smoke.ps1`).
+- **3-Layer Adaptive Dispatch**: Zero-overhead 4D semantic triage with transparent 1-line routing card, closed-loop context slicing (`10~25KB` sweet spot), calibrated native `research` subagent recon (`flash` = `gemini-4-hydrogen-tiered-high`, `inherit` = flagship Neon/Carbon), automatic 2-round stuck escalation to Astra (`xhigh`), and human-editable `registry/preferences.md`.
+- **Ceiling Quality + Fast Execution (Zero Downgrade)**: Keeps flagship reasoning tiers (`high`/`xhigh` + Codex official `service_tier="fast"`) while stripping non-reasoning bloat — direct macOS Mach-O `CodexCLI` binary discovery, desktop noise-feature slimming (`browser_use`/`computer_use`/`multi_agent`/`shell_snapshot`/`notify`), AGY `stream-json` stdin transport (zero temp prompt files, `--sandbox` read-only guard), and zero-filler output contracts.
+- **Zero-Config Auto-Detection**: Automatically attaches local images mentioned in prompts/context (`-i` on Codex, `view_file` on AGY), auto-enables read-only repo inspection when called without slices or on cross-repo queries, and auto-enables live web search when URLs/RFCs/CVEs/latest docs are requested.
+- **Host-Only & No Same-Platform CLI Hop**: Only the primary coordinator invokes Cowork (workers/subagents never call it). Inside Antigravity, never invoke Gemini via CLI — reserve Cowork for **GPT-6.2 Astra** and **Claude Opus 5.5** (forced read-only final UI screenshot review).
+- **Zero Overhead**: No `state.json`, no file locks, no slot leases, no telemetry, `<1s` offline smoke check (`scripts/smoke.py` / `scripts/smoke.ps1`).
 
 ## Structure
 - `SKILL.md` — adaptive dispatch guide, calibrated roster, presets, and CLI cheat sheet
 - `registry/models.json` — static 5-model table, aliases, and calibrated `subagent_tiers`
 - `registry/preferences.md` — human-editable routing preferences (`<=20` rules)
-- `scripts/invoke-model.ps1` — stateless one-shot runner (`-Preset`, `-ServiceTier`/`-NoFast`, line slicing, read-only guard, proxy + passive Cockpit rotation)
-- `scripts/invoke-batch.ps1` — parallel batch wrapper (strict `<=3` hard cap)
-- `scripts/smoke.ps1` — `<5s` AST + config + tiers + preset + slice + batch cap check
-- `scripts/lib/common.ps1` & `scripts/lib/ps1-shim-runner.ps1` — minimal shared helpers
-- `scripts/sync-to-codex.ps1` — Codex skill junction helper
+- `scripts/invoke-model.py` & `scripts/invoke-model.ps1` — stateless one-shot runner (macOS/Linux Python 3 & Windows PowerShell)
+- `scripts/invoke-batch.py` & `scripts/invoke-batch.ps1` — bounded parallel batch wrapper (strict `<=3` hard cap, shared process-group cleanup)
+- `scripts/smoke.py` & `scripts/smoke.ps1` — `<5s` offline AST + config + preset + slice + auto-detect + batch cap check
+- `scripts/lib/common.py` & `scripts/lib/common.ps1` — minimal shared helpers (`scutil --proxy` / HKCU proxy, binary discovery, passive Cockpit rotation)
 - `integrations/cowork-orchestrator-plugin/` — global Antigravity `AGENTS.md` rule bundle
 
 ## Quick Usage
-```powershell
-# Offline smoke check (<5s)
-powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\config\skills\cowork\scripts\smoke.ps1"
+
+### macOS / Linux (`python3`, zero external dependencies)
+```bash
+# Offline smoke check (<1s)
+python3 ~/.gemini/config/skills/cowork/scripts/smoke.py
 
 # One-shot Astra Fast (high) with line-range context slice
-powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\config\skills\cowork\scripts\invoke-model.ps1" -Preset code -ContextFiles "src\ctrl.py:120-260" -Prompt "Verify concurrency edge cases."
+python3 ~/.gemini/config/skills/cowork/scripts/invoke-model.py --preset code --context-files "src/ctrl.py:120-260" --prompt "Verify concurrency edge cases."
+
+# UI screenshot aesthetic review via Claude Opus 5.5 (read-only sandbox)
+python3 ~/.gemini/config/skills/cowork/scripts/invoke-model.py --preset ui --images "ui-final.png" --prompt "Audit visual hierarchy and spacing."
 
 # Bounded parallel batch (<=3 tasks)
+python3 ~/.gemini/config/skills/cowork/scripts/invoke-batch.py --batch-file tasks.json
+```
+
+### Windows (`powershell`)
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\config\skills\cowork\scripts\smoke.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\config\skills\cowork\scripts\invoke-model.ps1" -Preset code -ContextFiles "src\ctrl.py:120-260" -Prompt "Verify concurrency edge cases."
 powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\config\skills\cowork\scripts\invoke-batch.ps1" -BatchFile tasks.json
 ```
