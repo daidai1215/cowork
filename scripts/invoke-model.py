@@ -33,7 +33,7 @@ import common  # noqa: E402
 PRESETS: Dict[str, Dict[str, Any]] = {
     "code": {
         "name": "code",
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "effort": "high",
         "access_default": "read",
         "prefix": (
@@ -46,8 +46,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "math": {
         "name": "math",
-        "model": "gpt-6.2-astra",
-        "effort": "xhigh",
+        "model": "gpt-6.2-sol",
+        "effort": "high",
         "access_default": "read",
         "prefix": (
             "Provide rigorous derivation, boundary/stability verification, and exact final closed-form or algorithmic conclusion. "
@@ -59,7 +59,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "review": {
         "name": "review",
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "effort": "high",
         "access_default": "read",
         "prefix": (
@@ -85,7 +85,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "office": {
         "name": "office",
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "effort": "high",
         "access_default": "write",
         "prefix": "Use native Office plugins/tools directly to produce or repair the document cleanly. Never hand-roll raw OOXML.",
@@ -95,7 +95,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "image": {
         "name": "image",
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "effort": "high",
         "access_default": "write",
         "prefix": "Use native image generation to produce the requested asset cleanly.",
@@ -325,6 +325,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agy-settings", default="")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--registry-path", default="")
+    p.add_argument("--min-quota-pct", type=int, default=-1)
+    p.add_argument("--no-pre-switch", action="store_true")
+    p.add_argument("--wait-running-sec", type=float, default=180.0)
     return p
 
 
@@ -367,6 +370,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     context_entries: List[Dict[str, Any]] = []
     image_paths: List[Path] = []
     auto_detected: Dict[str, Any] = {"images": 0, "read_tools": False, "web_search": False}
+    cockpit_quota_info: Optional[Dict[str, Any]] = None
 
     try:
         parser = build_parser()
@@ -795,8 +799,62 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             previous_auth_after: Optional[str] = None
             previous_auth_known = False
+            tried_account_ids: List[str] = []
             in_batch_pgroup = os.environ.get("COWORK_IN_BATCH_PGROUP") == "1"
             deadline = (start_t + args.timeout_sec) if args.timeout_sec > 0 else None
+
+            # Proactive Cockpit quota check & pre-switch before Codex invocation
+            if rotation_enabled and not args.no_pre_switch:
+                ctx_bytes = len(final_prompt.encode("utf-8"))
+                min_q_override = args.min_quota_pct if args.min_quota_pct >= 0 else None
+                try:
+                    cockpit_quota_info = common.ensure_codex_quota_or_switch(
+                        preset=preset_name,
+                        effort=effort,
+                        context_bytes=ctx_bytes,
+                        min_hourly_override=min_q_override,
+                        invoke=invoke,
+                        refresh=False,
+                        auto_switch=True,
+                        codex_home=codex_home_path,
+                        rotation_wait_ms=rotation_wait_ms,
+                        wait_running_sec=max(0.0, float(args.wait_running_sec)),
+                    )
+                    if cockpit_quota_info.get("switched"):
+                        account_switched = True
+                        fr = cockpit_quota_info.get("from_account") or {}
+                        ac = cockpit_quota_info.get("active_account") or {}
+                        sys.stderr.write(
+                            f"Cockpit pre-switch: {fr.get('email') or fr.get('id')} (5h={fr.get('hourly_pct')}%) "
+                            f"-> {ac.get('email') or ac.get('id')} (5h={ac.get('hourly_pct')}%, 7d={ac.get('weekly_pct')}%)\n"
+                        )
+                    elif cockpit_quota_info.get("deferred"):
+                        rt = cockpit_quota_info.get("running_tasks") or []
+                        sys.stderr.write(
+                            f"Note: Deferred Cockpit switch because {len(rt)} active codex exec task(s) are still running.\n"
+                        )
+                    elif cockpit_quota_info.get("available") and cockpit_quota_info.get("sufficient") is False:
+                        ac = cockpit_quota_info.get("active_account") or {}
+                        th = cockpit_quota_info.get("threshold") or {}
+                        sys.stderr.write(
+                            f"Note: Codex quota low ({ac.get('email') or ac.get('id')}: 5h={ac.get('hourly_pct')}%, "
+                            f"threshold>={th.get('min_hourly_pct')}%) and no higher candidate available.\n"
+                        )
+                    # Adaptive tier step-down when quota is tight (keep high reasoning, trade speed for ~2x runway)
+                    if (
+                        not args.service_tier.strip()
+                        and not args.no_fast
+                        and effective_service_tier == "fast"
+                        and cockpit_quota_info.get("recommended_service_tier") == "default"
+                    ):
+                        effective_service_tier = "default"
+                        arguments = ['service_tier="default"' if a == 'service_tier="fast"' else a for a in arguments]
+                        sys.stderr.write("Note: Tight Codex quota across accounts -> stepped service_tier down to default (keeping effort intact).\n")
+                    cur_active_id = (cockpit_quota_info.get("active_account") or {}).get("id")
+                    if cur_active_id:
+                        tried_account_ids.append(str(cur_active_id))
+                except Exception as exc:
+                    cockpit_quota_info = {"available": False, "error": str(exc)}
 
             for attempt in range(1, 2 + max_retries):
                 if deadline is not None:
@@ -1029,6 +1087,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                     and (capture["quota"] or capture["auth_interrupted"])
                 )
                 if retryable:
+                    if capture["quota"] and not args.no_pre_switch:
+                        try:
+                            sw_res = common.ensure_codex_quota_or_switch(
+                                preset=preset_name,
+                                effort=effort,
+                                context_bytes=len(final_prompt.encode("utf-8")),
+                                min_hourly_override=args.min_quota_pct if args.min_quota_pct >= 0 else None,
+                                invoke=invoke,
+                                refresh=True,
+                                force_switch=True,
+                                exclude_ids=tried_account_ids,
+                                auto_switch=True,
+                                codex_home=codex_home_path,
+                                rotation_wait_ms=rotation_wait_ms,
+                                wait_running_sec=max(0.0, float(args.wait_running_sec)),
+                            )
+                            cockpit_quota_info = sw_res
+                            if sw_res.get("switched"):
+                                account_switched = True
+                                new_id = (sw_res.get("active_account") or {}).get("id")
+                                if new_id and new_id not in tried_account_ids:
+                                    tried_account_ids.append(str(new_id))
+                                ac = sw_res.get("active_account") or {}
+                                sys.stderr.write(
+                                    f"Cockpit quota-retry switch -> {ac.get('email') or ac.get('id')} "
+                                    f"(5h={ac.get('hourly_pct')}%, 7d={ac.get('weekly_pct')}%)\n"
+                                )
+                                continue
+                        except Exception:
+                            pass
                     if rotation_wait_ms > 0:
                         time.sleep(rotation_wait_ms / 1000.0)
                     continue
@@ -1119,6 +1207,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "startup_timeout": bool(capture["startup_timeout"]),
         "attempts": attempts,
         "account_switched": account_switched,
+        "cockpit_quota": cockpit_quota_info,
         "codex_fast_config": codex_fast_config,
         "codex_slim_features": codex_slim_features,
         "codex_model_catalog_cached": codex_model_catalog_cached,

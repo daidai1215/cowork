@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "lite": true,
-  "updated": "2026-11-20",
+  "updated": "2026-12-11",
   "subagent_tiers": {
     "calibrated_date": "2026-11-20",
     "recommended_research_tier": "flash",
@@ -30,18 +30,41 @@
   },
   "models": [
     {
+      "id": "gpt-6.2-sol",
+      "display_name": "GPT-6.2 Sol",
+      "channel": "codex",
+      "primary_disabled": false,
+      "read_only": false,
+      "role": "Default GPT flagship for heavy backend/concurrency, math/algorithms, root-cause debug, image_gen, office_plugins",
+      "invoke": {
+        "model_flag": "gpt-6.2-sol",
+        "default_effort": "high",
+        "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+        "service_tier": "fast",
+        "account_rotation": true,
+        "pre_switch_min_hourly_pct": 15,
+        "pre_switch_min_weekly_pct": 5,
+        "rotation_max_retries": 2,
+        "rotation_wait_sec": 10,
+        "connect_timeout_sec": 25,
+        "reconnect_abort_count": 2
+      }
+    },
+    {
       "id": "gpt-6.2-astra",
       "display_name": "GPT-6.2 Astra",
       "channel": "codex",
       "primary_disabled": false,
       "read_only": false,
-      "role": "Heavy backend/concurrency, math/algorithms, root-cause debug, image_gen, office_plugins",
+      "role": "Optional GPT-6.2 Astra fallback/override via explicit --model gpt-6.2-astra",
       "invoke": {
         "model_flag": "gpt-6.2-astra",
         "default_effort": "high",
         "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
         "service_tier": "fast",
         "account_rotation": true,
+        "pre_switch_min_hourly_pct": 15,
+        "pre_switch_min_weekly_pct": 5,
         "rotation_max_retries": 2,
         "rotation_wait_sec": 10,
         "connect_timeout_sec": 25,
@@ -102,9 +125,9 @@
     }
   ],
   "aliases": {
-    "best-rigor": "gpt-6.2-astra",
-    "best-math": "gpt-6.2-astra",
-    "best-image": "gpt-6.2-astra",
+    "best-rigor": "gpt-6.2-sol",
+    "best-math": "gpt-6.2-sol",
+    "best-image": "gpt-6.2-sol",
     "best-aesthetic": "claude-opus-5-5",
     "best-prose": "gemini-4-carbon",
     "best-knowledge": "gemini-4-carbon"

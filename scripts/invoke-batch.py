@@ -49,6 +49,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stagger-ms", type=int, default=300)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--registry-path", default="")
+    p.add_argument("--min-quota-pct", type=int, default=-1)
+    p.add_argument("--no-pre-switch", action="store_true")
+    p.add_argument("--wait-running-sec", type=float, default=180.0)
     return p
 
 
@@ -102,6 +105,8 @@ def _run_one_task(
     registry_path: str,
     stagger_ms: int,
     shared_env: Dict[str, str],
+    disable_worker_pre_switch: bool = False,
+    force_default_tier: bool = False,
 ) -> Dict[str, Any]:
     task_id = item["id"]
     task = item["raw"]
@@ -156,6 +161,10 @@ def _run_one_task(
 
         if registry_path.strip():
             child_args.extend(["--registry-path", registry_path])
+        if disable_worker_pre_switch:
+            child_args.append("--no-pre-switch")
+        if force_default_tier and not switches.get("no_fast") and not str(task.get("service_tier") or "").strip():
+            child_args.append("--no-fast")
         if dry_run:
             child_args.append("--dry-run")
 
@@ -248,6 +257,53 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except Exception:
                     pass
 
+        # Single batch-level Cockpit quota check & pre-switch (prevents sibling race conditions mid-batch)
+        batch_quota_info: Optional[Dict[str, Any]] = None
+        force_default_tier = False
+        codex_presets = {"code", "math", "review", "office", "image"}
+        codex_task_count = 0
+        has_heavy_codex = False
+        for item in prepared_tasks:
+            t = item["raw"]
+            p_name = str(t.get("preset") or "").strip().lower()
+            m_name = str(t.get("model") or "").strip().lower()
+            eff_name = str(t.get("effort") or "").strip().lower()
+            is_codex = (p_name in codex_presets) or ("gpt-" in m_name) or m_name in ("best-rigor", "best-math", "best-image")
+            if is_codex:
+                codex_task_count += 1
+                if p_name == "math" or eff_name in ("xhigh", "max", "ultra"):
+                    has_heavy_codex = True
+
+        if not args.dry_run and not args.no_pre_switch and codex_task_count > 0:
+            try:
+                batch_quota_info = common.ensure_codex_quota_or_switch(
+                    preset="math" if has_heavy_codex else "code",
+                    effort="xhigh" if has_heavy_codex else "high",
+                    min_hourly_override=args.min_quota_pct if args.min_quota_pct >= 0 else None,
+                    refresh=False,
+                    auto_switch=True,
+                    task_count=codex_task_count,
+                    wait_running_sec=max(0.0, float(args.wait_running_sec)),
+                )
+                if batch_quota_info.get("switched"):
+                    fr = batch_quota_info.get("from_account") or {}
+                    ac = batch_quota_info.get("active_account") or {}
+                    sys.stderr.write(
+                        f"Batch Cockpit pre-switch ({codex_task_count} Codex tasks): "
+                        f"{fr.get('email') or fr.get('id')} (5h={fr.get('hourly_pct')}%) -> "
+                        f"{ac.get('email') or ac.get('id')} (5h={ac.get('hourly_pct')}%, 7d={ac.get('weekly_pct')}%)\n"
+                    )
+                elif batch_quota_info.get("deferred"):
+                    rt = batch_quota_info.get("running_tasks") or []
+                    sys.stderr.write(
+                        f"Note: Batch Cockpit switch deferred because {len(rt)} active codex exec task(s) are running.\n"
+                    )
+                if batch_quota_info.get("recommended_service_tier") == "default":
+                    force_default_tier = True
+                    sys.stderr.write("Note: Tight Codex quota for batch -> stepping Codex workers to service_tier=default (keeping effort intact).\n")
+            except Exception as exc:
+                batch_quota_info = {"available": False, "error": str(exc)}
+
         invoke_script = SCRIPT_DIR / "invoke-model.py"
         results: List[Optional[Dict[str, Any]]] = [None] * len(prepared_tasks)
 
@@ -262,6 +318,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.registry_path,
                     args.stagger_ms,
                     shared_env,
+                    True,
+                    force_default_tier,
                 ): idx
                 for idx, item in enumerate(prepared_tasks)
             }
@@ -281,6 +339,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "failed": failed,
                 "duration_sec": round(time.monotonic() - start_t, 3),
                 "dry_run": bool(args.dry_run),
+                "cockpit_quota": batch_quota_info,
                 "results": results,
             }
         )
