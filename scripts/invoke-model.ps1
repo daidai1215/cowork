@@ -64,21 +64,21 @@ function Get-PresetSpec {
     switch ($Name.Trim().ToLowerInvariant()) {
         'code' {
             return @{
-                name = 'code'; model = 'gpt-6.2-sol'; effort = 'high'
+                name = 'code'; model = 'gpt-6.3-astra'; effort = 'high'
                 prefix = 'Return production-ready code/diff and critical edge cases only. Omit filler or verbose recap.'
                 shell = $false; full_cfg = $false; tag = $null
             }
         }
         'math' {
             return @{
-                name = 'math'; model = 'gpt-6.2-sol'; effort = 'high'
+                name = 'math'; model = 'gpt-6.3-astra'; effort = 'high'
                 prefix = 'Provide rigorous derivation, boundary/stability verification, and a concise final conclusion.'
                 shell = $false; full_cfg = $false; tag = $null
             }
         }
         'review' {
             return @{
-                name = 'review'; model = 'gpt-6.2-sol'; effort = 'high'
+                name = 'review'; model = 'gpt-6.3-astra'; effort = 'high'
                 prefix = 'Return ONLY concrete issues in `[P0|P1|P2] file:line - issue + 1-sentence fix` format (<=500 words). If none, reply `NO_BLOCKERS`.'
                 shell = $false; full_cfg = $false; tag = $null
             }
@@ -92,14 +92,14 @@ function Get-PresetSpec {
         }
         'office' {
             return @{
-                name = 'office'; model = 'gpt-6.2-sol'; effort = 'high'
+                name = 'office'; model = 'gpt-6.3-astra'; effort = 'high'
                 prefix = 'Use native Office plugins/tools directly to produce or repair the document. Never hand-roll raw OOXML.'
                 shell = $true; full_cfg = $true; tag = 'office'
             }
         }
         'image' {
             return @{
-                name = 'image'; model = 'gpt-6.2-sol'; effort = 'high'
+                name = 'image'; model = 'gpt-6.3-astra'; effort = 'high'
                 prefix = 'Use native image generation to produce the requested asset cleanly.'
                 shell = $true; full_cfg = $true; tag = 'image_gen'
             }
@@ -339,7 +339,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($Effort)) {
         $Effort = [string](Get-OrchestraProperty $invoke 'default_effort' 'high')
     }
-    if ($Effort -notin @('low', 'medium', 'high', 'xhigh', 'max', 'ultra') -or $Effort -notin $supportedEfforts) {
+    if ($Effort -notin @('low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent') -or $Effort -notin $supportedEfforts) {
         throw "ORCHESTRA_ARGS: Unsupported effort '$Effort' for $modelId (supported: $($supportedEfforts -join ', '))."
     }
 

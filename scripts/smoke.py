@@ -118,15 +118,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             if mid:
                 ids.add(mid)
 
-        sol = common.resolve_model_entry(reg, "gpt-6.2-sol") or {}
-        astra = common.resolve_model_entry(reg, "gpt-6.2-astra") or {}
+        astra63 = common.resolve_model_entry(reg, "gpt-6.3-astra") or {}
         opus = common.resolve_model_entry(reg, "claude-opus-5-5") or {}
+        codex_ids = [str(m.get("id", "")) for m in (models or []) if str(m.get("channel", "")) == "codex"]
+        check("sole codex model is gpt-6.3-astra", codex_ids == ["gpt-6.3-astra"], str(codex_ids))
         check(
-            "sol fast service_tier & rotation",
-            str((sol.get("invoke") or {}).get("service_tier", "")) == "fast"
-            and bool((sol.get("invoke") or {}).get("account_rotation", False)),
+            "gpt-6.3-astra fast service_tier & rotation",
+            str((astra63.get("invoke") or {}).get("service_tier", "")) == "fast"
+            and bool((astra63.get("invoke") or {}).get("account_rotation", False)),
         )
-        check("astra optional entry still resolvable", str(astra.get("id", "")) == "gpt-6.2-astra")
         check("opus read_only enforced in registry", bool(opus.get("read_only", False)))
         check("quota classifier ignores context_length_exceeded", common.get_error_kind("context length exceeded") == "external")
         check("quota classifier catches 429 rate limit", common.get_error_kind("HTTP 429 rate_limit_exceeded") == "quota")
@@ -140,7 +140,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         check(
             "active codex exec detector ignores exec-server and desktop GUI",
-            common._is_active_codex_exec_command("/Applications/ChatGPT.app/.../codex exec --json -m gpt-6.2-sol -")
+            common._is_active_codex_exec_command("/Applications/ChatGPT.app/.../codex exec --json -m gpt-6.3-astra -")
             and not common._is_active_codex_exec_command("/Applications/ChatGPT.app/.../codex -c forced_login_method=chatgpt exec-server --remote https://x")
             and not common._is_active_codex_exec_command("/Applications/ChatGPT.app/.../Codex (Aperitif) --type=renderer"),
         )
@@ -177,7 +177,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             shot_png = tmp_path / "shot.png"
             _make_tiny_png(shot_png)
 
-            # 1. Preset code -> Sol high + fast + slim features + web_search="disabled" + zero --add-dir on external context
+            # 1. Preset code -> GPT-6.3 Astra high + fast + slim features + web_search="disabled" + zero --add-dir on external context
             rc1, j1, _ = _run_py(
                 invoke_script,
                 [
@@ -195,7 +195,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "dry-run preset code + slim + image + zero add-dir leak",
                 rc1 == 0
                 and isinstance(j1, dict)
-                and j1.get("model") == "gpt-6.2-sol"
+                and j1.get("model") == "gpt-6.3-astra"
                 and j1.get("effort") == "high"
                 and j1.get("service_tier") == "fast"
                 and bool(j1.get("codex_ephemeral"))
@@ -213,7 +213,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             rc2, j2, _ = _run_py(
                 invoke_script,
                 [
-                    "--model", "gpt-6.2-sol-xhigh",
+                    "--model", "gpt-6.3-astra-xhigh",
                     "--allow-read-tools",
                     "--allow-web",
                     "--no-fast",
@@ -228,7 +228,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "dry-run suffix xhigh + allow-read-tools + allow-web + NoFast",
                 rc2 == 0
                 and isinstance(j2, dict)
-                and j2.get("model") == "gpt-6.2-sol"
+                and j2.get("model") == "gpt-6.3-astra"
                 and j2.get("effort") == "xhigh"
                 and j2.get("service_tier") == "default"
                 and bool(j2.get("codex_fast_config"))
@@ -278,7 +278,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # 5. Reject reversed line range
             rc5, _, _ = _run_py(
                 invoke_script,
-                ["--model", "gpt-6.2-sol", "--context-files", "registry/models.json:5-1", "--prompt", "OK", "--dry-run", "--registry-path", str(reg_path)],
+                ["--model", "gpt-6.3-astra", "--context-files", "registry/models.json:5-1", "--prompt", "OK", "--dry-run", "--registry-path", str(reg_path)],
                 root,
             )
             check("reject reversed line range", rc5 == 2, f"exit={rc5}")

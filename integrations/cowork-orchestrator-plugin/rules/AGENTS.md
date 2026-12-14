@@ -8,10 +8,10 @@
 
 2. **零降智 · 提质加速执行纪律（闭环喂料 + T=0 并行 + 分级工具）**
 - **禁止 AGY 套娃 & 严禁降档换速度**：Antigravity 内禁止通过 CLI 调用 `agy` 通道的 Gemini 模型（Neon / Carbon / 4H）；跨平台调用主力思考档位锁定 `high`/`xhigh`（绝不降到 `low`/`medium` 牺牲质量）。
-- **符号闭环切片 + 全自动感知（免手动传开关）**：调 `gpt-6.2-sol` 前，主控优先把**目标代码行号切片 + 被调用的关键类型/接口签名**打入 `--context-files "a.py:start-end,types.py:start-end"`（`10~25KB` 甜点区，1 轮 20~35s 直出）；脚本已内置**全自动识别**：Prompt/上下文提及本地图片自动原生挂图，未给切片或涉及跨文件/全仓排查自动开只读查仓，涉及 URL/最新文档/RFC/CVE/榜单自动开联网搜索（无需用户或主控手动加开关）。
-- **T=0 后台抢跑 & 卡壳 2 轮升级**：确定边界后立刻以 `WaitMsBeforeAsync=5000` 后台启动 Cowork，等待期间主控/Swarm 并行推进本地脚手架、外围代码与单测，绝不干等；若同 Bug/单测/数值发散**连续修 2 轮未收敛**或遇隐蔽数学/并发陷阱，自动用闭环切片 + `<=20` 行报错唤 `gpt-6.2-sol`（`high`，必要时显式 `--effort xhigh`）破局。
+- **符号闭环切片 + 全自动感知（免手动传开关）**：调 `gpt-6.3-astra` 前，主控优先把**目标代码行号切片 + 被调用的关键类型/接口签名**打入 `--context-files "a.py:start-end,types.py:start-end"`（`10~25KB` 甜点区，1 轮 20~35s 直出）；脚本已内置**全自动识别**：Prompt/上下文提及本地图片自动原生挂图，未给切片或涉及跨文件/全仓排查自动开只读查仓，涉及 URL/最新文档/RFC/CVE/榜单自动开联网搜索（无需用户或主控手动加开关）。
+- **T=0 后台抢跑 & 卡壳 2 轮升级**：确定边界后立刻以 `WaitMsBeforeAsync=5000` 后台启动 Cowork，等待期间主控/Swarm 并行推进本地脚手架、外围代码与单测，绝不干等；若同 Bug/单测/数值发散**连续修 2 轮未收敛**或遇隐蔽数学/并发陷阱，自动用闭环切片 + `<=20` 行报错唤 `gpt-6.3-astra`（`high`，必要时显式 `--effort xhigh`）破局。
 - **精准档位与受控并发**：
-  - `gpt-6.2-sol`（默认 GPT，Codex，默认官方 Fast `service_tier="fast"`，默认思考锁定 `high`，按需可显式 `xhigh` 或 `--model gpt-6.2-astra`）：优先 `--preset code|math|review|office|image` + 闭环行号切片；**主智能体自主评估额度与安全切号**——可用 `scripts/quota-check.py` 查看 5h/7d 额度与在跑 GPT 任务，不够时无需请示直接切号（自动先等待在跑 `codex exec` 结束，按 7d 余量均衡选号，批次前统一查额防竞态，全局余量偏紧时保持 `high` 不降智并自动切 `default` tier 保续航）；仅做大块独立重任务，禁碎任务高频调用。
+  - `gpt-6.3-astra`（唯一 GPT，Codex，默认官方 Fast `service_tier="fast"`，默认思考锁定 `high`，按需可显式 `xhigh`/`max`/`ultra`/`persistent`）：优先 `--preset code|math|review|office|image` + 闭环行号切片；**主智能体自主评估额度与安全切号**——可用 `scripts/quota-check.py` 查看 5h/7d 额度与在跑 GPT 任务，不够时无需请示直接切号（自动先等待在跑 `codex exec` 结束，按 7d 余量均衡选号，批次前统一查额防竞态，全局余量偏紧时保持 `high` 不降智并自动切 `default` tier 保续航）；仅做大块独立重任务，禁碎任务高频调用。
   - `claude-opus-5-5`（AGY，强制只读 `--sandbox`，`high`）：仅重要前端终稿截图视觉把关（`--preset ui --images <screenshot.png>`，`<=500` 字，单次）。
   - `invoke-batch.py`（Windows 为 `invoke-batch.ps1`）硬上限 **`<=3` 并发**且仅限低频独立重任务。
 

@@ -271,7 +271,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             is_codex = (p_name in codex_presets) or ("gpt-" in m_name) or m_name in ("best-rigor", "best-math", "best-image")
             if is_codex:
                 codex_task_count += 1
-                if p_name == "math" or eff_name in ("xhigh", "max", "ultra"):
+                if p_name == "math" or eff_name in ("xhigh", "max", "ultra", "persistent"):
                     has_heavy_codex = True
 
         if not args.dry_run and not args.no_pre_switch and codex_task_count > 0:

@@ -84,7 +84,7 @@ function Resolve-ModelEntry {
         if ([string](Get-OrchestraProperty $m 'id' '') -ieq $candidate) { return $m }
     }
 
-    $baseSlug = [regex]::Replace($candidate, '-(low|medium|high|xhigh|max|ultra)$', '')
+    $baseSlug = [regex]::Replace($candidate, '-(low|medium|high|xhigh|max|ultra|persistent)$', '')
     if ($baseSlug -ne $candidate) {
         foreach ($m in $models) {
             if ([string](Get-OrchestraProperty $m 'id' '') -ieq $baseSlug) { return $m }

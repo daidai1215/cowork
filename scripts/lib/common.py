@@ -105,7 +105,7 @@ def read_json_file(path: Path) -> Optional[Any]:
 def resolve_model_with_suffix(
     registry: Dict[str, Any], name: str
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Resolve model entry and optional trailing effort suffix (e.g. gpt-6.2-astra-xhigh)."""
+    """Resolve model entry and optional trailing effort suffix (e.g. gpt-6.3-astra-xhigh)."""
     candidate = (name or "").strip()
     if not candidate:
         return None, None
@@ -121,7 +121,7 @@ def resolve_model_with_suffix(
         if isinstance(m, dict) and str(m.get("id", "")).lower() == candidate.lower():
             return m, None
 
-    m_suf = re.match(r"^(.+)-(low|medium|high|xhigh|max|ultra)$", candidate, flags=re.IGNORECASE)
+    m_suf = re.match(r"^(.+)-(low|medium|high|xhigh|max|ultra|persistent)$", candidate, flags=re.IGNORECASE)
     if m_suf:
         base_slug = m_suf.group(1)
         inferred_effort = m_suf.group(2).lower()
@@ -976,7 +976,7 @@ def estimate_codex_quota_threshold(
     req_hourly = base_hourly
     req_weekly = base_weekly
 
-    if e in ("xhigh", "max", "ultra"):
+    if e in ("xhigh", "max", "ultra", "persistent"):
         req_hourly = max(req_hourly, 25)
         req_weekly = max(req_weekly, 8)
         reasons.append(f"effort={e}")

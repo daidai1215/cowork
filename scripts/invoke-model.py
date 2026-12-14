@@ -33,7 +33,7 @@ import common  # noqa: E402
 PRESETS: Dict[str, Dict[str, Any]] = {
     "code": {
         "name": "code",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.3-astra",
         "effort": "high",
         "access_default": "read",
         "prefix": (
@@ -46,7 +46,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "math": {
         "name": "math",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.3-astra",
         "effort": "high",
         "access_default": "read",
         "prefix": (
@@ -59,7 +59,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "review": {
         "name": "review",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.3-astra",
         "effort": "high",
         "access_default": "read",
         "prefix": (
@@ -85,7 +85,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "office": {
         "name": "office",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.3-astra",
         "effort": "high",
         "access_default": "write",
         "prefix": "Use native Office plugins/tools directly to produce or repair the document cleanly. Never hand-roll raw OOXML.",
@@ -95,7 +95,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "image": {
         "name": "image",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.3-astra",
         "effort": "high",
         "access_default": "write",
         "prefix": "Use native image generation to produce the requested asset cleanly.",
@@ -561,7 +561,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         supported_efforts = [str(e) for e in (invoke.get("efforts") or [])]
         if not effort.strip():
             effort = str(invoke.get("default_effort", "high") or "high")
-        if effort not in ("low", "medium", "high", "xhigh", "max", "ultra") or effort not in supported_efforts:
+        if effort not in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent") or effort not in supported_efforts:
             raise RuntimeError(
                 f"ORCHESTRA_ARGS: Unsupported effort '{effort}' for {model_id} (supported: {', '.join(supported_efforts)})."
             )
@@ -805,7 +805,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             # Proactive Cockpit quota check & pre-switch before Codex invocation
             if rotation_enabled and not args.no_pre_switch:
-                ctx_bytes = len(final_prompt.encode("utf-8"))
+                ctx_bytes = len(prompt.encode("utf-8"))
                 min_q_override = args.min_quota_pct if args.min_quota_pct >= 0 else None
                 try:
                     cockpit_quota_info = common.ensure_codex_quota_or_switch(
@@ -1092,7 +1092,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             sw_res = common.ensure_codex_quota_or_switch(
                                 preset=preset_name,
                                 effort=effort,
-                                context_bytes=len(final_prompt.encode("utf-8")),
+                                context_bytes=len(prompt.encode("utf-8")),
                                 min_hourly_override=args.min_quota_pct if args.min_quota_pct >= 0 else None,
                                 invoke=invoke,
                                 refresh=True,

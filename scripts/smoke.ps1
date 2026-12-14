@@ -71,11 +71,11 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($id)) { $ids[$id] = $true }
     }
 
-    $sol = Resolve-ModelEntry -Registry $reg -Name 'gpt-6.2-sol'
+    $astra63 = Resolve-ModelEntry -Registry $reg -Name 'gpt-6.3-astra'
     $opus = Resolve-ModelEntry -Registry $reg -Name 'claude-opus-5-5'
-    Assert-Smoke 'sol fast service_tier & rotation' (
-        [string](Get-OrchestraProperty (Get-OrchestraProperty $sol 'invoke') 'service_tier' '') -eq 'fast' -and
-        [bool](Get-OrchestraProperty (Get-OrchestraProperty $sol 'invoke') 'account_rotation' $false)
+    Assert-Smoke 'gpt-6.3-astra fast service_tier & rotation' (
+        [string](Get-OrchestraProperty (Get-OrchestraProperty $astra63 'invoke') 'service_tier' '') -eq 'fast' -and
+        [bool](Get-OrchestraProperty (Get-OrchestraProperty $astra63 'invoke') 'account_rotation' $false)
     )
     Assert-Smoke 'opus read_only enforced in registry' ([bool](Get-OrchestraProperty $opus 'read_only' $false))
 
@@ -91,7 +91,7 @@ try {
     $psExe = Join-Path $PSHOME 'powershell.exe'
     if (-not [IO.File]::Exists($psExe)) { $psExe = 'powershell.exe' }
 
-    # 1. Preset code -> Sol high + fast + ephemeral + no unstable warning flag
+    # 1. Preset code -> GPT-6.3 Astra high + fast + ephemeral + no unstable warning flag
     $r1 = Invoke-OrchestraProcess -FilePath $psExe -Arguments @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $invokeScript,
         '-Preset', 'code', '-Prompt', 'OK', '-ContextFiles', 'registry\models.json:1-5', '-DryRun', '-RegistryPath', $regPath
@@ -99,14 +99,14 @@ try {
     $j1 = if ($r1.stdout.Count -gt 0) { ($r1.stdout[-1] | ConvertFrom-Json) } else { $null }
     Assert-Smoke 'dry-run preset code + fast + slice' (
         $r1.exit_code -eq 0 -and $null -ne $j1 -and
-        $j1.model -eq 'gpt-6.2-sol' -and $j1.effort -eq 'high' -and
+        $j1.model -eq 'gpt-6.3-astra' -and $j1.effort -eq 'high' -and
         $j1.service_tier -eq 'fast' -and [bool]$j1.codex_ephemeral -and
         (@($j1.arguments) -contains 'service_tier="fast"') -and
         -not (@($j1.arguments) -contains 'suppress_unstable_features_warning=true') -and
         ([string]$j1.stdin -match 'models\.json:L1-L5')
     )
 
-    # 2. Preset math + NoFast -> Sol high + default service_tier
+    # 2. Preset math + NoFast -> GPT-6.3 Astra high + default service_tier
     $r2 = Invoke-OrchestraProcess -FilePath $psExe -Arguments @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $invokeScript,
         '-Preset', 'math', '-NoFast', '-Prompt', 'OK', '-DryRun', '-RegistryPath', $regPath
@@ -114,7 +114,7 @@ try {
     $j2 = if ($r2.stdout.Count -gt 0) { ($r2.stdout[-1] | ConvertFrom-Json) } else { $null }
     Assert-Smoke 'dry-run preset math high + NoFast' (
         $r2.exit_code -eq 0 -and $null -ne $j2 -and
-        $j2.model -eq 'gpt-6.2-sol' -and $j2.effort -eq 'high' -and $j2.service_tier -eq 'default'
+        $j2.model -eq 'gpt-6.3-astra' -and $j2.effort -eq 'high' -and $j2.service_tier -eq 'default'
     )
 
     # 3. Preset ui -> Opus high read-only; reject write access
@@ -136,7 +136,7 @@ try {
     # 4. Reject invalid line range
     $r5 = Invoke-OrchestraProcess -FilePath $psExe -Arguments @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $invokeScript,
-        '-Model', 'gpt-6.2-sol', '-ContextFiles', 'registry\models.json:5-1', '-Prompt', 'OK', '-DryRun', '-RegistryPath', $regPath
+        '-Model', 'gpt-6.3-astra', '-ContextFiles', 'registry\models.json:5-1', '-Prompt', 'OK', '-DryRun', '-RegistryPath', $regPath
     ) -WorkDir $root -TimeoutSec 15 -CaptureStdout
     Assert-Smoke 'reject reversed line range' ($r5.exit_code -eq 2) "exit=$($r5.exit_code)"
 
