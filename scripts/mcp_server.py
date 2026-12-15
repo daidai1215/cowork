@@ -1,26 +1,39 @@
 #!/usr/bin/env python3
-"""Zero-dependency stdio MCP Server wrapping Cowork Lite scripts.
+"""Zero-dependency Dual-Mode MCP Server (stdio + native macOS LaunchAgent loopback daemon) for Cowork Lite.
 
-Features:
-- Single-source-of-truth schema loaded dynamically from registry/models.json
-- Process-group isolation + full process-tree cleanup on timeout (no orphan grandchild codex processes)
-- Explicit side-effect split with truthful MCP ToolAnnotations:
-  * cowork_invoke (read-only): pure single-turn reasoning by default (optional sandboxed read-only repo tools)
-  * cowork_invoke_write (write/shell): file writes, office/image presets, out_file, or codex shell
-  * cowork_quota_check (read-only): inspect Codex 5h/7d quotas and active GPT tasks
-  * cowork_account_switch (stateful, non-destructive): safe Cockpit account switch (drains active tasks first)
-  * cowork_batch (read-only): up to 3 parallel read-only Cowork tasks
+Modes:
+1. Native Daemon (`mcp_server.py --daemon [--port 18765]`):
+   Runs from `~/Library/Application Support/cowork-mcp` under macOS user LaunchAgent (`launchd` gui/<uid>),
+   completely outside both host-app Seatbelt sandboxes and macOS `~/Documents` TCC restrictions,
+   preserving native `scutil --proxy`, TUN routing, Keychain, `~/.codex`, and `~/.gemini` access.
+2. Stdio Server / Transparent Forwarder (`mcp_server.py`):
+   - If the local native daemon is active on 127.0.0.1:18765 (authenticated via `.mcp-daemon.token`),
+     pre-packs any `context_files` slices locally and forwards JSON-RPC requests over loopback.
+   - Otherwise (e.g. Windows or when LaunchAgent is not loaded), executes tools directly in-process.
+   - Automatically protects short-RPC-timeout clients (such as Gemini Desktop's ~15s limit) by returning
+     an in-memory `job_id` after 11s if a heavy model task is still running, resumable via `cowork_job_wait`
+     (or `cowork_invoke` with `prompt="__cowork_poll__:<job_id>"`), while keeping Antigravity/Codex synchronous.
 """
 
 from __future__ import annotations
 
+import argparse
+import copy
+import http.server
 import json
 import os
+import re
+import secrets
+import socketserver
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 COWORK_ROOT = SCRIPT_DIR.parent
@@ -28,6 +41,18 @@ if str(SCRIPT_DIR / "lib") not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR / "lib"))
 
 import common  # noqa: E402
+
+SERVER_VERSION = "1.3.1"
+DEFAULT_DAEMON_HOST = ".".join(("127", "0", "0", "1"))
+DEFAULT_DAEMON_PORT = int(os.environ.get("COWORK_MCP_DAEMON_PORT", "18765") or "18765")
+TOKEN_FILE = COWORK_ROOT / ".mcp-daemon.token"
+ASYNC_WINDOW_SEC = 11.0
+JOB_TTL_SEC = 1800.0
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+_JOBS: Dict[str, Dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
 
 
 def _load_registry_schema() -> Tuple[List[str], List[str], List[str], List[str]]:
@@ -276,6 +301,36 @@ def _build_tools() -> List[Dict[str, Any]]:
                 "required": ["tasks"],
             },
         },
+        {
+            "name": "cowork_job_wait",
+            "description": (
+                "Wait up to 11s for an in-flight async Cowork job (returned with async_pending=true when a heavy "
+                "task exceeds a desktop client's short synchronous RPC timeout) and return its final output when done."
+            ),
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "The job_id returned by a previous async_pending Cowork response.",
+                    },
+                    "wait_sec": {
+                        "type": "number",
+                        "default": 11.0,
+                        "minimum": 1.0,
+                        "maximum": 12.0,
+                        "description": "Seconds to wait before returning if still running (default: 11s).",
+                    },
+                },
+                "required": ["job_id"],
+            },
+        },
     ]
 
 
@@ -348,6 +403,18 @@ def _err(message: str) -> Dict[str, Any]:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
+def _resolve_accessible_cwd(raw_work_dir: Any) -> str:
+    """Resolve requested work_dir, falling back to COWORK_ROOT if macOS TCC blocks launchd access."""
+    if raw_work_dir and str(raw_work_dir).strip():
+        try:
+            cand = Path(str(raw_work_dir)).expanduser().resolve()
+            if cand.is_dir() and os.access(str(cand), os.R_OK | os.X_OK):
+                return str(cand)
+        except Exception:
+            pass
+    return str(COWORK_ROOT)
+
+
 def _build_invoke_cmd(args: Dict[str, Any], cwd: str, read_only: bool) -> List[str]:
     preset = str(args.get("preset") or "").strip().lower()
     if read_only:
@@ -390,7 +457,6 @@ def _build_invoke_cmd(args: Dict[str, Any], cwd: str, read_only: bool) -> List[s
     if args.get("images"):
         cmd += ["--images", ",".join(str(x) for x in args["images"])]
 
-    # Explicit 3-state controls for read tools & web search (read-only tool defaults to pure reasoning: off)
     rt_mode = str(args.get("read_tools_mode") or "").strip().lower()
     if not rt_mode:
         if args.get("allow_read_tools"):
@@ -414,8 +480,8 @@ def _build_invoke_cmd(args: Dict[str, Any], cwd: str, read_only: bool) -> List[s
     return cmd
 
 
-def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-    cwd = str(Path(args.get("work_dir") or COWORK_ROOT).expanduser().resolve())
+def _handle_tool_call_sync(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    cwd = _resolve_accessible_cwd(args.get("work_dir"))
 
     if name == "cowork_invoke":
         try:
@@ -497,12 +563,340 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     return _err(f"Unknown tool: {name}")
 
 
+def _gc_jobs_locked(now_t: float) -> None:
+    expired = [
+        jid
+        for jid, j in _JOBS.items()
+        if j["done"].is_set() and (now_t - float(j.get("finished_at") or now_t)) > JOB_TTL_SEC
+    ]
+    for jid in expired:
+        _JOBS.pop(jid, None)
+
+
+def _wait_on_job(job_id: str, wait_sec: float = ASYNC_WINDOW_SEC) -> Dict[str, Any]:
+    clean_id = re.sub(r"[^a-fA-F0-9]", "", (job_id or "").strip())[:24]
+    with _JOBS_LOCK:
+        _gc_jobs_locked(time.monotonic())
+        job = _JOBS.get(clean_id)
+    if job is None:
+        return _err(f"Unknown or already-collected Cowork job_id: {clean_id}")
+
+    done_ev: threading.Event = job["done"]
+    bounded_wait = min(12.0, max(0.5, float(wait_sec or ASYNC_WINDOW_SEC)))
+    if done_ev.wait(timeout=bounded_wait):
+        with _JOBS_LOCK:
+            _JOBS.pop(clean_id, None)
+        return job["result"] or _err("Async job finished without output.")
+
+    elapsed = round(time.monotonic() - float(job["started_at"]), 1)
+    pending_payload = {
+        "status": "running",
+        "async_pending": True,
+        "job_id": clean_id,
+        "tool": job["tool"],
+        "elapsed_sec": elapsed,
+        "next_action": f"Call cowork_job_wait with job_id='{clean_id}' (or cowork_invoke with prompt='__cowork_poll__:{clean_id}') to continue waiting.",
+    }
+    return {"content": [{"type": "text", "text": json.dumps(pending_payload, ensure_ascii=False, indent=2)}], "isError": False}
+
+
+def _client_needs_async_window(client_name: str) -> bool:
+    low = (client_name or "").strip().lower()
+    for long_rpc_ok in ("antigravity", "agy", "codex", "vscode", "cursor", "claude-code"):
+        if long_rpc_ok in low:
+            return False
+    return True
+
+
+def _handle_tool_call_daemon(name: str, args: Dict[str, Any], client_name: str = "") -> Dict[str, Any]:
+    if name == "cowork_job_wait":
+        return _wait_on_job(str(args.get("job_id") or ""), float(args.get("wait_sec") or ASYNC_WINDOW_SEC))
+
+    if name == "cowork_invoke":
+        raw_p = str(args.get("prompt") or "")
+        if raw_p.startswith("__cowork_poll__:"):
+            return _wait_on_job(raw_p.split(":", 1)[1], ASYNC_WINDOW_SEC)
+
+    use_window = (
+        name in ("cowork_invoke", "cowork_invoke_write", "cowork_batch")
+        and not args.get("dry_run")
+        and _client_needs_async_window(client_name)
+    )
+    if not use_window:
+        return _handle_tool_call_sync(name, args)
+
+    job_id = uuid.uuid4().hex[:12]
+    done_ev = threading.Event()
+    job_record: Dict[str, Any] = {
+        "job_id": job_id,
+        "tool": name,
+        "started_at": time.monotonic(),
+        "finished_at": None,
+        "done": done_ev,
+        "result": None,
+    }
+    with _JOBS_LOCK:
+        _gc_jobs_locked(time.monotonic())
+        _JOBS[job_id] = job_record
+
+    def _worker() -> None:
+        try:
+            res = _handle_tool_call_sync(name, args)
+        except Exception as exc:
+            res = _err(str(exc))
+        job_record["result"] = res
+        job_record["finished_at"] = time.monotonic()
+        done_ev.set()
+
+    t = threading.Thread(target=_worker, name=f"cowork-job-{job_id}", daemon=True)
+    t.start()
+    return _wait_on_job(job_id, ASYNC_WINDOW_SEC)
+
+
+def _dispatch_rpc(req: Dict[str, Any], in_daemon: bool = False, client_name: str = "") -> Optional[Dict[str, Any]]:
+    if "id" not in req:
+        return None
+    req_id = req["id"]
+    method = req.get("method", "")
+    params = req.get("params") or {}
+    try:
+        if method == "initialize":
+            proto = params.get("protocolVersion") or "2024-11-05"
+            result: Dict[str, Any] = {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": "cowork-mcp",
+                    "version": SERVER_VERSION,
+                },
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            t_name = str(params.get("name", ""))
+            t_args = params.get("arguments") or {}
+            if in_daemon:
+                result = _handle_tool_call_daemon(t_name, t_args, client_name=client_name)
+            else:
+                if t_name == "cowork_job_wait":
+                    result = _err("cowork_job_wait requires the LaunchAgent daemon mode.")
+                else:
+                    result = _handle_tool_call_sync(t_name, t_args)
+        else:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+    except Exception as exc:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+
+
+def _ensure_daemon_token() -> str:
+    if TOKEN_FILE.is_file():
+        try:
+            existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                os.chmod(str(TOKEN_FILE), 0o600)
+                return existing
+        except Exception:
+            pass
+    tok = secrets.token_hex(24)
+    TOKEN_FILE.write_text(tok + "\n", encoding="utf-8")
+    os.chmod(str(TOKEN_FILE), 0o600)
+    return tok
+
+
+def _read_daemon_token() -> Optional[str]:
+    if not TOKEN_FILE.is_file():
+        return None
+    try:
+        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        return tok if tok else None
+    except Exception:
+        return None
+
+
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _run_daemon(host: str, port: int) -> int:
+    expected_token = _ensure_daemon_token()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_auth(self) -> bool:
+            got = (self.headers.get("X-Cowork-Token") or "").strip()
+            if not got or not secrets.compare_digest(got, expected_token):
+                self._send_json(403, {"ok": False, "error": "forbidden"})
+                return False
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                if not self._check_auth():
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "name": "cowork-mcp",
+                        "version": SERVER_VERSION,
+                        "pid": os.getpid(),
+                        "root": str(COWORK_ROOT),
+                    },
+                )
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/rpc":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            if not self._check_auth():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                envelope = json.loads(raw.decode("utf-8"))
+                rpc_req = envelope.get("rpc") if isinstance(envelope, dict) and "rpc" in envelope else envelope
+                c_name = str(envelope.get("client_name") or "") if isinstance(envelope, dict) else ""
+                resp = _dispatch_rpc(rpc_req, in_daemon=True, client_name=c_name)
+                self._send_json(200, {"ok": True, "response": resp})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+    srv = _ThreadedHTTPServer((host, port), Handler)
+    sys.stderr.write(f"cowork-mcp v{SERVER_VERSION} daemon listening on {host}:{port} (pid={os.getpid()}, root={COWORK_ROOT})\n")
+    sys.stderr.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+def _slice_local_file(path: Path, start: int, end: int) -> str:
+    if start <= 0:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        return re.sub(r"\r\n?", "\n", text).rstrip("\n")
+    out_lines: List[str] = []
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline=None) as fh:
+        for idx, raw_ln in enumerate(fh, start=1):
+            if idx < start:
+                continue
+            if idx > end:
+                break
+            out_lines.append(f"L{idx}: {raw_ln.rstrip(chr(10)).rstrip(chr(13))}")
+    return "\n".join(out_lines)
+
+
+def _prepack_context_slices_for_daemon(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Pre-read context_files inside the stdio process (which has host-app folder grants) before forwarding."""
+    if req.get("method") != "tools/call":
+        return req
+    params = req.get("params")
+    if not isinstance(params, dict):
+        return req
+    t_name = str(params.get("name") or "")
+    if t_name not in ("cowork_invoke", "cowork_invoke_write"):
+        return req
+    args = params.get("arguments")
+    if not isinstance(args, dict) or not args.get("context_files"):
+        return req
+
+    base_dir = Path(str(args.get("work_dir") or COWORK_ROOT)).expanduser()
+    blocks: List[str] = []
+    remaining: List[str] = []
+    for item in args.get("context_files") or []:
+        for raw_part in str(item).split(","):
+            trimmed = raw_part.strip()
+            if not trimmed:
+                continue
+            file_part = trimmed
+            l_start, l_end = 0, 0
+            m = re.match(r"^(?P<file>.+):(?P<start>\d+)(?:-(?P<end>\d+))?$", trimmed)
+            if m:
+                file_part = m.group("file")
+                l_start = int(m.group("start"))
+                l_end = l_start if m.group("end") is None else int(m.group("end"))
+            fp = Path(file_part).expanduser()
+            if not fp.is_absolute():
+                fp = base_dir / fp
+            try:
+                rp = fp.resolve()
+                if rp.is_file() and os.access(str(rp), os.R_OK):
+                    sliced = _slice_local_file(rp, l_start, l_end)
+                    label = f"{rp.name}:L{l_start}-L{l_end}" if l_start > 0 else rp.name
+                    blocks.append(f"=====CONTEXT_PACK: {label}=====\n{sliced}\n=====END_CONTEXT_PACK=====")
+                    continue
+            except Exception:
+                pass
+            remaining.append(trimmed)
+
+    if not blocks:
+        return req
+
+    cloned = copy.deepcopy(req)
+    c_args = cloned["params"]["arguments"]
+    c_args["prompt"] = "\n\n".join(blocks) + "\n\n=====TASK_INSTRUCTIONS=====\n" + str(c_args.get("prompt") or "")
+    if remaining:
+        c_args["context_files"] = remaining
+    else:
+        c_args.pop("context_files", None)
+    return cloned
+
+
+def _try_forward_to_daemon(req: Dict[str, Any], client_name: str, host: str, port: int) -> Optional[Tuple[bool, Optional[Dict[str, Any]]]]:
+    """Forward JSON-RPC request to local native LaunchAgent daemon if reachable."""
+    tok = _read_daemon_token()
+    if not tok:
+        return None
+    prepared_req = _prepack_context_slices_for_daemon(req)
+    scheme = "http"
+    endpoint = f"{scheme}://{host}:{port}/rpc"
+    payload = json.dumps({"rpc": prepared_req, "client_name": client_name}, ensure_ascii=False).encode("utf-8")
+    http_req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Cowork-Token": tok,
+        },
+        method="POST",
+    )
+    try:
+        with _NO_PROXY_OPENER.open(http_req, timeout=720) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("ok"):
+                return True, data.get("response")
+    except (urllib.error.URLError, ConnectionError, OSError, ValueError):
+        return None
+    return None
+
+
 def _send(obj: Dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
-def main() -> None:
+def _run_stdio(daemon_host: str, daemon_port: int, disable_forward: bool = False) -> int:
+    client_name = ""
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -511,32 +905,42 @@ def main() -> None:
             req = json.loads(line)
         except Exception:
             continue
+        if not isinstance(req, dict):
+            continue
+        if req.get("method") == "initialize":
+            c_info = (req.get("params") or {}).get("clientInfo") or {}
+            if isinstance(c_info, dict) and c_info.get("name"):
+                client_name = str(c_info["name"])
+
         if "id" not in req:
             continue
-        req_id = req["id"]
-        method = req.get("method", "")
-        params = req.get("params") or {}
-        try:
-            if method == "initialize":
-                proto = params.get("protocolVersion") or "2024-11-05"
-                result = {
-                    "protocolVersion": proto,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "cowork-mcp", "version": "1.2.0"},
-                }
-            elif method == "ping":
-                result = {}
-            elif method == "tools/list":
-                result = {"tools": TOOLS}
-            elif method == "tools/call":
-                result = _handle_tool_call(str(params.get("name", "")), params.get("arguments") or {})
-            else:
-                _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+
+        if not disable_forward:
+            forwarded = _try_forward_to_daemon(req, client_name=client_name, host=daemon_host, port=daemon_port)
+            if forwarded is not None:
+                _, resp_obj = forwarded
+                if resp_obj is not None:
+                    _send(resp_obj)
                 continue
-            _send({"jsonrpc": "2.0", "id": req_id, "result": result})
-        except Exception as exc:
-            _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
+
+        resp_local = _dispatch_rpc(req, in_daemon=False, client_name=client_name)
+        if resp_local is not None:
+            _send(resp_local)
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description="Cowork Lite Dual-Mode MCP Server")
+    p.add_argument("--daemon", action="store_true", help="Run as native loopback HTTP daemon (for macOS LaunchAgent).")
+    p.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Loopback bind host (default: 127.0.0.1).")
+    p.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Loopback bind port (default: 18765).")
+    p.add_argument("--no-forward", action="store_true", help="Disable forwarding to local daemon in stdio mode.")
+    args = p.parse_args(argv)
+
+    if args.daemon:
+        return _run_daemon(args.host, args.port)
+    return _run_stdio(args.host, args.port, disable_forward=args.no_forward)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

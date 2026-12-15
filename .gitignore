@@ -6,6 +6,7 @@
 *.log
 *.lock
 .registry.lock
+.mcp-daemon.token
 
 # Python bytecode cache
 __pycache__/
