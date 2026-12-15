@@ -428,6 +428,7 @@ try {
         foreach ($arg in @(
             'exec', '--json', '-s',
             $(if ($Access -eq 'read') { 'read-only' } else { 'workspace-write' }),
+            '-c', 'approval_policy="never"',
             '--disable', 'unbounded_connection_retries',
             '--skip-git-repo-check'
         )) { [void]$arguments.Add([string]$arg) }

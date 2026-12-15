@@ -257,28 +257,53 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except Exception:
                     pass
 
-        # Single batch-level Cockpit quota check & pre-switch (prevents sibling race conditions mid-batch)
+        # Single batch-level Cockpit quota check & pre-switch (resolves actual models/efforts/context bytes from registry)
         batch_quota_info: Optional[Dict[str, Any]] = None
         force_default_tier = False
-        codex_presets = {"code", "math", "review", "office", "image"}
+        reg_obj = common.read_json_file(common.get_registry_path(args.registry_path))
+        reg_presets = common.get_registry_presets(reg_obj) if isinstance(reg_obj, dict) else {}
         codex_task_count = 0
         has_heavy_codex = False
+        batch_context_bytes = 0
         for item in prepared_tasks:
             t = item["raw"]
             p_name = str(t.get("preset") or "").strip().lower()
-            m_name = str(t.get("model") or "").strip().lower()
-            eff_name = str(t.get("effort") or "").strip().lower()
-            is_codex = (p_name in codex_presets) or ("gpt-" in m_name) or m_name in ("best-rigor", "best-math", "best-image")
+            p_spec = reg_presets.get(p_name) or {}
+            m_name = str(t.get("model") or p_spec.get("model") or "").strip()
+            eff_name = str(t.get("effort") or p_spec.get("effort") or "high").strip().lower()
+            m_entry, suf_eff = common.resolve_model_with_suffix(reg_obj, m_name) if (isinstance(reg_obj, dict) and m_name) else (None, None)
+            if suf_eff and not str(t.get("effort") or "").strip():
+                eff_name = suf_eff
+            is_codex = bool(m_entry and str(m_entry.get("channel") or "") == "codex")
             if is_codex:
                 codex_task_count += 1
                 if p_name == "math" or eff_name in ("xhigh", "max", "ultra", "persistent"):
                     has_heavy_codex = True
+                # Estimate prompt + context_files payload size
+                batch_context_bytes += len(str(t.get("prompt") or "").encode("utf-8"))
+                ctx_raw = t.get("context_files")
+                ctx_list = ctx_raw if isinstance(ctx_raw, list) else ([ctx_raw] if ctx_raw else [])
+                t_cwd = Path(str(t.get("work_dir") or os.getcwd())).expanduser().resolve()
+                for c_item in ctx_list:
+                    for part in str(c_item).split(","):
+                        fp = part.strip().split(":")[0].strip()
+                        if not fp:
+                            continue
+                        cp = Path(fp).expanduser()
+                        if not cp.is_absolute():
+                            cp = t_cwd / cp
+                        try:
+                            if cp.is_file():
+                                batch_context_bytes += min(cp.stat().st_size, 65536)
+                        except Exception:
+                            pass
 
         if not args.dry_run and not args.no_pre_switch and codex_task_count > 0:
             try:
                 batch_quota_info = common.ensure_codex_quota_or_switch(
                     preset="math" if has_heavy_codex else "code",
                     effort="xhigh" if has_heavy_codex else "high",
+                    context_bytes=batch_context_bytes,
                     min_hourly_override=args.min_quota_pct if args.min_quota_pct >= 0 else None,
                     refresh=False,
                     auto_switch=True,

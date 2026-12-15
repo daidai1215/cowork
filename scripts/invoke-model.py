@@ -181,6 +181,10 @@ def new_capture() -> Dict[str, Any]:
         "reconnect_aborted": False,
         "events_count": 0,
         "first_event_ms": None,
+        "first_tool_ms": None,
+        "last_progress_ms": None,
+        "last_event_type": None,
+        "tool_calls_count": 0,
         "auth_interrupted": False,
         "agy_not_logged_in": False,
         "input_tokens": None,
@@ -317,8 +321,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-codex-shell", action="store_true")
     p.add_argument("--allow-read-tools", action="store_true")
     p.add_argument("--no-read-tools", action="store_true")
+    p.add_argument("--read-tools-mode", choices=["auto", "on", "off"], default="auto")
     p.add_argument("--allow-web", action="store_true")
     p.add_argument("--no-web", action="store_true")
+    p.add_argument("--web-mode", choices=["auto", "on", "off"], default="auto")
     p.add_argument("--full-codex-config", action="store_true")
     p.add_argument("--keep-session", action="store_true")
     p.add_argument("--enable-agy-slash-commands", action="store_true")
@@ -367,6 +373,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     response_truncated = False
     spawn_to_first_event_ms: Optional[float] = None
     first_event_to_done_ms: Optional[float] = None
+    quota_check_ms: Optional[float] = None
     context_entries: List[Dict[str, Any]] = []
     image_paths: List[Path] = []
     auto_detected: Dict[str, Any] = {"images": 0, "read_tools": False, "web_search": False}
@@ -380,21 +387,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         model = args.model or ""
         effort = args.effort or ""
         allow_codex_shell = bool(args.allow_codex_shell)
-        allow_read_tools = bool(args.allow_read_tools)
-        no_read_tools = bool(args.no_read_tools)
-        allow_web = bool(args.allow_web)
-        no_web = bool(args.no_web)
+        allow_read_tools = bool(args.allow_read_tools or args.read_tools_mode == "on")
+        no_read_tools = bool(args.no_read_tools or args.read_tools_mode == "off")
+        allow_web = bool(args.allow_web or args.web_mode == "on")
+        no_web = bool(args.no_web or args.web_mode == "off")
         full_codex_config = bool(args.full_codex_config)
         tags_raw = list(args.tags or [])
+
+        reg_path = common.get_registry_path(args.registry_path)
+        registry = common.read_json_file(reg_path)
+        if not isinstance(registry, dict):
+            raise RuntimeError(f"ORCHESTRA_EXTERNAL: Missing registry file: {reg_path}")
+        active_presets = common.get_registry_presets(registry) or PRESETS
 
         preset_spec = None
         if args.preset and args.preset.strip():
             key = args.preset.strip().lower()
-            if key not in PRESETS:
+            if key not in active_presets:
+                allowed = ", ".join(sorted(active_presets.keys()))
                 raise RuntimeError(
-                    f"ORCHESTRA_ARGS: Unsupported -Preset '{args.preset}'. Use code, math, review, ui, office, or image."
+                    f"ORCHESTRA_ARGS: Unsupported -Preset '{args.preset}'. Use {allowed}."
                 )
-            preset_spec = PRESETS[key]
+            preset_spec = active_presets[key]
             preset_name = preset_spec["name"]
             if not model.strip():
                 model = preset_spec["model"]
@@ -529,11 +543,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 kb = round(total_ctx_bytes / 1024.0, 1)
                 sys.stderr.write(f"Note: Context pack is {kb}KB (>40KB); consider slicing with path:start-end.\n")
             prompt = "\n\n".join(ctx_blocks) + "\n\n=====TASK_INSTRUCTIONS=====\n" + prompt
-
-        reg_path = common.get_registry_path(args.registry_path)
-        registry = common.read_json_file(reg_path)
-        if not isinstance(registry, dict):
-            raise RuntimeError(f"ORCHESTRA_EXTERNAL: Missing registry file: {reg_path}")
 
         model_obj, suffix_effort = common.resolve_model_with_suffix(registry, model)
         if not model_obj:
@@ -680,6 +689,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "--json",
                     "-s",
                     "read-only" if access == "read" else "workspace-write",
+                    "-c",
+                    'approval_policy="never"',
                     "--disable",
                     "unbounded_connection_retries",
                     "--skip-git-repo-check",
@@ -820,6 +831,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         rotation_wait_ms=rotation_wait_ms,
                         wait_running_sec=max(0.0, float(args.wait_running_sec)),
                     )
+                    quota_check_ms = cockpit_quota_info.get("quota_check_ms")
                     if cockpit_quota_info.get("switched"):
                         account_switched = True
                         fr = cockpit_quota_info.get("from_account") or {}
@@ -881,6 +893,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 auth_after_known = False
 
                 if rotation_enabled:
+                    # Wait briefly if a sibling process is actively executing a Cockpit switch
+                    with common.codex_switch_lock(timeout_sec=10.0):
+                        pass
                     common.wait_cockpit_quiet(codex_home_path, rotation_wait_ms)
                     try:
                         auth_before = common.get_codex_auth_fingerprint(codex_home_path)
@@ -925,17 +940,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                         _check_reconnect(line)
                         return
                     capture["events_count"] += 1
+                    now_ev_ms = round((time.monotonic() - attempt_start) * 1000.0, 1)
                     if capture["first_event_ms"] is None:
-                        capture["first_event_ms"] = round((time.monotonic() - attempt_start) * 1000.0, 1)
+                        capture["first_event_ms"] = now_ev_ms
+                    capture["last_progress_ms"] = now_ev_ms
                     if args.stream_stdout:
                         sys.stdout.write(line + "\n")
                         sys.stdout.flush()
 
                     if channel == "codex":
                         ev_type = str(ev.get("type", ""))
+                        if ev_type:
+                            capture["last_event_type"] = ev_type
+                        item_obj = ev.get("item") if isinstance(ev.get("item"), dict) else None
+                        item_type = str(item_obj.get("type", "")) if item_obj else ""
+                        if item_type and any(tok in item_type for tok in ("command", "tool", "mcp", "web_search", "function")):
+                            if ev_type in ("item.started", "item.created"):
+                                capture["tool_calls_count"] += 1
+                            if capture["first_tool_ms"] is None:
+                                capture["first_tool_ms"] = now_ev_ms
                         if ev_type == "item.completed":
-                            item_obj = ev.get("item")
-                            if isinstance(item_obj, dict) and str(item_obj.get("type", "")) == "agent_message":
+                            if item_obj is not None and item_type == "agent_message":
                                 msg_text = str(item_obj.get("text", "") or "")
                                 if msg_text.strip():
                                     capture["codex_messages"].append(msg_text)
@@ -1066,7 +1091,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     error_message = f"Startup handshake timed out after {effective_connect_timeout}s (check proxy/network)."
                     break
                 if capture["timeout"]:
-                    error_message = "Invocation timed out; process tree terminated."
+                    stage = (
+                        f"startup_timeout (no events within {effective_connect_timeout}s)"
+                        if capture["startup_timeout"]
+                        else f"total_timeout (last_event={capture['last_event_type']}, tool_calls={capture['tool_calls_count']}, last_progress_ms={capture['last_progress_ms']})"
+                    )
+                    error_message = f"Invocation timed out [{stage}]; process tree terminated."
                     break
                 if capture["reconnect_aborted"] and not attempt_switched:
                     error_message = f"Connection aborted after {capture['reconnect_count']} repeated disconnect failures."
@@ -1219,6 +1249,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "images_count": len(image_paths),
         "auto_detected": auto_detected,
         "provider_exit": provider_exit,
+        "last_event_type": capture["last_event_type"],
+        "tool_calls_count": capture["tool_calls_count"],
         "error": error_message,
         "usage": {
             "input_tokens": capture["input_tokens"],
@@ -1228,7 +1260,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "total_tokens": capture["total_tokens"],
         },
         "timings_ms": {
+            "quota_check_ms": quota_check_ms,
             "spawn_to_first_event_ms": spawn_to_first_event_ms,
+            "first_tool_ms": capture["first_tool_ms"],
+            "last_progress_ms": capture["last_progress_ms"],
             "first_event_to_done_ms": first_event_to_done_ms,
             "total_ms": round(elapsed * 1000.0, 1),
         },

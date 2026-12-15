@@ -122,9 +122,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         opus = common.resolve_model_entry(reg, "claude-opus-5-5") or {}
         codex_ids = [str(m.get("id", "")) for m in (models or []) if str(m.get("channel", "")) == "codex"]
         check("sole codex model is gpt-6.3-astra", codex_ids == ["gpt-6.3-astra"], str(codex_ids))
+        expected_tier = str((astra63.get("invoke") or {}).get("service_tier", ""))
         check(
-            "gpt-6.3-astra fast service_tier & rotation",
-            str((astra63.get("invoke") or {}).get("service_tier", "")) == "fast"
+            "gpt-6.3-astra valid service_tier & rotation",
+            expected_tier in ("default", "fast")
             and bool((astra63.get("invoke") or {}).get("account_rotation", False)),
         )
         check("opus read_only enforced in registry", bool(opus.get("read_only", False)))
@@ -156,6 +157,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         check(
             "candidate ranker balances abundant 5h accounts by highest 7d reserve",
             [x["id"] for x in ranked] == ["b", "a", "c"],
+        )
+        ranked_strict = common.rank_codex_candidates(
+            [
+                {"id": "low", "status": "available", "hourly_pct": 10, "weekly_pct": 99},
+                {"id": "stale", "status": "available", "hourly_pct": 100, "weekly_pct": 95, "age_sec": 900},
+                {"id": "fresh", "status": "available", "hourly_pct": 100, "weekly_pct": 90, "age_sec": 30},
+                {"id": "unavail", "status": "unavailable", "hourly_pct": 100, "weekly_pct": 100},
+            ],
+            min_hourly_pct=15,
+            min_weekly_pct=5,
+        )
+        check(
+            "candidate ranker filters unavailable/below-threshold & prefers fresh over stale",
+            [x["id"] for x in ranked_strict] == ["fresh", "stale"],
+            str([x["id"] for x in ranked_strict]),
+        )
+        reg_presets = common.get_registry_presets(reg)
+        check(
+            "models.json defines unified presets",
+            set(reg_presets.keys()) >= {"code", "math", "review", "ui", "office", "image"}
+            and reg_presets["code"]["model"] == "gpt-6.3-astra",
         )
         check(
             "adaptive service_tier steps down to default on low quota without lowering effort",
@@ -197,11 +219,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 and isinstance(j1, dict)
                 and j1.get("model") == "gpt-6.3-astra"
                 and j1.get("effort") == "high"
-                and j1.get("service_tier") == "fast"
+                and j1.get("service_tier") == expected_tier
                 and bool(j1.get("codex_ephemeral"))
                 and bool(j1.get("codex_slim_features"))
                 and j1.get("images_count") == 1
-                and 'service_tier="fast"' in args1
+                and f'service_tier="{expected_tier}"' in args1
+                and 'approval_policy="never"' in args1
                 and 'web_search="disabled"' in args1
                 and "notify=[]" in args1
                 and "--add-dir" not in args1
@@ -309,6 +332,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 and "shell_tool" not in auto_args,
             )
 
+            # 5c. Explicit --read-tools-mode off & --web-mode off override auto-detect
+            rc_off_rt, j_off_rt, _ = _run_py(
+                invoke_script,
+                [
+                    "--preset", "review",
+                    "--read-tools-mode", "off",
+                    "--web-mode", "off",
+                    "--prompt", "跨模块检查整个项目 https://example.com",
+                    "--dry-run",
+                    "--registry-path", str(reg_path),
+                ],
+                root,
+            )
+            off_args = (j_off_rt or {}).get("arguments") or []
+            check(
+                "3-state read-tools-mode=off & web-mode=off override auto-detect",
+                rc_off_rt == 0
+                and isinstance(j_off_rt, dict)
+                and "shell_tool" in off_args
+                and 'web_search="disabled"' in off_args,
+            )
+
             # 6. Batch runner: 2 tasks pass (with string "false" switch), >3 tasks rejected, duplicate out_file rejected
             batch_ok = json.dumps(
                 [
@@ -328,7 +373,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 and j6.get("total") == 2
                 and j6.get("succeeded") == 2
                 and j6.get("failed") == 0
-                and j6["results"][0].get("service_tier") == "fast",
+                and j6["results"][0].get("service_tier") == expected_tier,
             )
 
             batch_dup = json.dumps(

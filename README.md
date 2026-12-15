@@ -11,12 +11,14 @@ Lightweight, stateless adaptive cross-platform CLI bridge between **Antigravity 
 
 ## Structure
 - `SKILL.md` — adaptive dispatch guide, calibrated roster, presets, and CLI cheat sheet
-- `registry/models.json` — static model table, aliases, and calibrated `subagent_tiers`
+- `registry/models.json` — single source of truth for models, aliases, presets, and calibrated `subagent_tiers`
 - `registry/preferences.md` — human-editable routing preferences (`<=20` rules)
-- `scripts/invoke-model.py` & `scripts/invoke-model.ps1` — stateless one-shot runner (macOS/Linux Python 3 & Windows PowerShell)
-- `scripts/invoke-batch.py` & `scripts/invoke-batch.ps1` — bounded parallel batch wrapper (strict `<=3` hard cap, shared process-group cleanup)
-- `scripts/smoke.py` & `scripts/smoke.ps1` — `<5s` offline AST + config + preset + slice + auto-detect + batch cap check
-- `scripts/lib/common.py` & `scripts/lib/common.ps1` — minimal shared helpers (`scutil --proxy` / HKCU proxy, binary discovery, passive Cockpit rotation)
+- `scripts/invoke-model.py` & `scripts/invoke-model.ps1` — stateless one-shot runner (`approval_policy="never"`, 3-state tool controls, segmented timings, fast-path Cockpit quota check)
+- `scripts/invoke-batch.py` & `scripts/invoke-batch.ps1` — bounded parallel batch wrapper (`<=3` cap, batch-level quota check & process-group cleanup)
+- `scripts/quota-check.py` — Codex 5h/7d quota inspector & safe drain-before-switch helper (official Cockpit CLI)
+- `scripts/mcp_server.py` — zero-dependency stdio MCP server (dynamic schema from `models.json`, read/write split with truthful `ToolAnnotations`, process-tree timeout cleanup)
+- `scripts/smoke.py` & `scripts/smoke.ps1` — `<5s` offline AST + config + preset + slice + auto-detect + quota/ranking + batch cap check
+- `scripts/lib/common.py` & `scripts/lib/common.ps1` — shared helpers (proxy discovery, binary discovery, cross-process switch lock, fast-path Cockpit quota & 7d-balanced ranking)
 - `integrations/cowork-orchestrator-plugin/` — global Antigravity `AGENTS.md` rule bundle
 
 ## Quick Usage

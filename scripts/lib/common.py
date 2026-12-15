@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
@@ -13,12 +15,18 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover (Windows)
+    fcntl = None  # type: ignore[assignment]
 
 ORCHESTRA_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -134,6 +142,50 @@ def resolve_model_with_suffix(
 def resolve_model_entry(registry: Dict[str, Any], name: str) -> Optional[Dict[str, Any]]:
     entry, _ = resolve_model_with_suffix(registry, name)
     return entry
+
+
+def get_registry_presets(registry: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Return normalized preset definitions from registry/models.json."""
+    raw = (registry or {}).get("presets")
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        name = str(k).strip().lower()
+        if not name:
+            continue
+        out[name] = {
+            "name": name,
+            "model": str(v.get("model") or ""),
+            "effort": str(v.get("effort") or "high"),
+            "access_default": str(v.get("access_default") or "read"),
+            "read_only_mcp": bool(v.get("read_only_mcp", str(v.get("access_default") or "read") == "read")),
+            "prefix": str(v.get("prefix") or ""),
+            "shell": bool(v.get("shell", False)),
+            "full_cfg": bool(v.get("full_cfg", False)),
+            "tag": v.get("tag"),
+        }
+    return out
+
+
+def get_registry_efforts(registry: Optional[Dict[str, Any]]) -> List[str]:
+    """Return ordered unique reasoning effort names declared in models.json."""
+    order = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    seen = set()
+    for m in (registry or {}).get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        for eff in ((m.get("invoke") or {}).get("efforts") or []):
+            s = str(eff).strip().lower()
+            if s:
+                seen.add(s)
+    if not seen:
+        return list(order)
+    ordered = [e for e in order if e in seen]
+    extras = sorted(e for e in seen if e not in order)
+    return ordered + extras
 
 
 def redact_proxy_url(url: Optional[str]) -> Optional[str]:
@@ -1024,12 +1076,78 @@ def _parse_codex_quota_payload(payload: Optional[Dict[str, Any]]) -> Dict[str, A
     }
 
 
+def _fetch_single_codex_quota(
+    cli: str,
+    account_id: str,
+    refresh: bool = False,
+    meta: Optional[Dict[str, Any]] = None,
+    is_current: bool = False,
+) -> Dict[str, Any]:
+    q_args = ["account", "quota", "codex", account_id, "--json"]
+    if refresh:
+        q_args.insert(4, "--refresh")
+    ok_q, q_obj, err_q = _run_cockpit_json(cli, q_args, timeout_sec=12.0 if refresh else 5.0)
+    parsed = _parse_codex_quota_payload(q_obj if isinstance(q_obj, dict) else None) if ok_q else {
+        "status": "error",
+        "updated_at": None,
+        "hourly_pct": None,
+        "hourly_reset_at": None,
+        "hourly_window_min": 300,
+        "weekly_pct": None,
+        "weekly_reset_at": None,
+        "weekly_window_min": 10080,
+        "reset_credits_available": None,
+        "error": err_q,
+    }
+    updated_at = parsed.get("updated_at")
+    age_sec = round(max(0.0, time.time() - float(updated_at)), 1) if isinstance(updated_at, (int, float)) else None
+    item = meta or {}
+    return {
+        "id": account_id,
+        "email": item.get("email"),
+        "name": item.get("name"),
+        "plan": item.get("plan"),
+        "tags": item.get("tags") or [],
+        "current": is_current,
+        "age_sec": age_sec,
+        **parsed,
+    }
+
+
+def get_current_codex_quota_fast(
+    refresh: bool = False,
+    cli_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fast-path: inspect ONLY the currently bound Codex account (2 CLI calls instead of 2+N)."""
+    cli = cli_path or resolve_cockpit_cli()
+    if not cli:
+        return {"available": False, "error": "cockpit_cli_not_found"}
+
+    ok_st, status_obj, err_st = _run_cockpit_json(cli, ["account", "codex-status", "--json"], timeout_sec=5.0)
+    if not ok_st or not isinstance(status_obj, dict):
+        return {"available": False, "cli": cli, "error": f"codex_status_failed: {err_st}"}
+
+    bound_id = str(status_obj.get("boundAccountId") or "").strip() or None
+    if not bound_id:
+        return {"available": True, "cli": cli, "bound_account_id": None, "codex_running": bool(status_obj.get("running", False)), "current": None}
+
+    cur_entry = _fetch_single_codex_quota(cli, bound_id, refresh=refresh, is_current=True)
+    return {
+        "available": True,
+        "cli": cli,
+        "bound_account_id": bound_id,
+        "codex_running": bool(status_obj.get("running", False)),
+        "current": cur_entry,
+    }
+
+
 def get_codex_quota_snapshot(
     refresh_current: bool = False,
     refresh_all: bool = False,
     cli_path: Optional[str] = None,
+    max_workers: int = 4,
 ) -> Dict[str, Any]:
-    """Read current Codex binding and all saved Codex accounts + quotas via official Cockpit CLI."""
+    """Read current Codex binding and all saved Codex accounts + quotas via official Cockpit CLI (bounded parallel)."""
     cli = cli_path or resolve_cockpit_cli()
     if not cli:
         return {"available": False, "error": "cockpit_cli_not_found", "accounts": []}
@@ -1049,48 +1167,29 @@ def get_codex_quota_snapshot(
             "accounts": [],
         }
 
-    accounts: List[Dict[str, Any]] = []
-    current_entry: Optional[Dict[str, Any]] = None
-    now_ts = time.time()
+    valid_items = [item for item in acc_list if isinstance(item, dict) and str(item.get("id") or "").strip()]
+    accounts: List[Optional[Dict[str, Any]]] = [None] * len(valid_items)
 
-    for item in acc_list:
-        if not isinstance(item, dict):
-            continue
-        aid = str(item.get("id") or "").strip()
-        if not aid:
-            continue
-        is_current = bool(bound_id and aid == bound_id)
-        q_args = ["account", "quota", "codex", aid, "--json"]
-        if refresh_all or (refresh_current and is_current):
-            q_args.insert(4, "--refresh")
-        ok_q, q_obj, err_q = _run_cockpit_json(cli, q_args, timeout_sec=12.0 if "--refresh" in q_args else 5.0)
-        parsed = _parse_codex_quota_payload(q_obj if isinstance(q_obj, dict) else None) if ok_q else {
-            "status": "error",
-            "updated_at": None,
-            "hourly_pct": None,
-            "hourly_reset_at": None,
-            "hourly_window_min": 300,
-            "weekly_pct": None,
-            "weekly_reset_at": None,
-            "weekly_window_min": 10080,
-            "reset_credits_available": None,
-            "error": err_q,
-        }
-        updated_at = parsed.get("updated_at")
-        age_sec = round(max(0.0, now_ts - float(updated_at)), 1) if isinstance(updated_at, (int, float)) else None
-        entry = {
-            "id": aid,
-            "email": item.get("email"),
-            "name": item.get("name"),
-            "plan": item.get("plan"),
-            "tags": item.get("tags") or [],
-            "current": is_current,
-            "age_sec": age_sec,
-            **parsed,
-        }
-        accounts.append(entry)
-        if is_current:
-            current_entry = entry
+    def _job(idx: int, item: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        aid = str(item["id"]).strip()
+        is_cur = bool(bound_id and aid == bound_id)
+        do_refresh = bool(refresh_all or (refresh_current and is_cur))
+        return idx, _fetch_single_codex_quota(cli, aid, refresh=do_refresh, meta=item, is_current=is_cur)
+
+    if len(valid_items) <= 1:
+        for idx, item in enumerate(valid_items):
+            _, entry = _job(idx, item)
+            accounts[idx] = entry
+    else:
+        workers = max(1, min(max_workers, len(valid_items)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_job, idx, item) for idx, item in enumerate(valid_items)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, entry = fut.result()
+                accounts[idx] = entry
+
+    final_accounts = [a for a in accounts if isinstance(a, dict)]
+    current_entry = next((a for a in final_accounts if a.get("current")), None)
 
     return {
         "available": True,
@@ -1098,7 +1197,7 @@ def get_codex_quota_snapshot(
         "bound_account_id": bound_id,
         "codex_running": bool(status_obj.get("running", False)),
         "current": current_entry,
-        "accounts": accounts,
+        "accounts": final_accounts,
     }
 
 
@@ -1113,10 +1212,10 @@ def _is_active_codex_exec_command(cmd: str) -> bool:
     return bool(re.search(r"(?:^|/|\\)codex(?:\.exe)?\s+(?:.*\s)?exec(?:\s|$)", s))
 
 
-def find_running_codex_exec_tasks(exclude_pids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
-    """Detect active `codex exec` processes currently running on this machine."""
+def _scan_running_codex_exec_tasks(exclude_pids: Optional[List[int]] = None) -> Tuple[bool, List[Dict[str, Any]], str]:
+    """Scan active `codex exec` processes; returns (ok, running_list, error)."""
     if sys.platform == "win32":
-        return []
+        return True, [], ""
     excl = {os.getpid()}
     if exclude_pids:
         for pid in exclude_pids:
@@ -1133,9 +1232,9 @@ def find_running_codex_exec_tasks(exclude_pids: Optional[List[int]] = None) -> L
             check=False,
         )
         if proc.returncode != 0:
-            return []
-    except Exception:
-        return []
+            return False, [], f"ps_exit_{proc.returncode}"
+    except Exception as exc:
+        return False, [], str(exc)
 
     running: List[Dict[str, Any]] = []
     for raw_line in (proc.stdout or "").splitlines():
@@ -1159,7 +1258,48 @@ def find_running_codex_exec_tasks(exclude_pids: Optional[List[int]] = None) -> L
                 "work_dir": m_cwd.group(1).strip("\"'") if m_cwd else None,
             }
         )
-    return running
+    return True, running, ""
+
+
+def find_running_codex_exec_tasks(exclude_pids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+    """Detect active `codex exec` processes currently running on this machine."""
+    ok, running, _ = _scan_running_codex_exec_tasks(exclude_pids=exclude_pids)
+    return running if ok else []
+
+
+@contextlib.contextmanager
+def codex_switch_lock(timeout_sec: float = 15.0) -> Iterator[bool]:
+    """Cross-process advisory lock coordinating Codex account switches and task launches."""
+    if fcntl is None:
+        yield True
+        return
+    lock_path = Path(tempfile.gettempdir()) / "cowork-codex-switch.lock"
+    fh = None
+    acquired = False
+    try:
+        fh = lock_path.open("a+", encoding="utf-8")
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        yield acquired
+    finally:
+        if fh is not None:
+            try:
+                if acquired:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 def wait_for_codex_exec_drain(
@@ -1169,7 +1309,9 @@ def wait_for_codex_exec_drain(
 ) -> Dict[str, Any]:
     """Wait for active `codex exec` tasks to finish before switching Codex accounts."""
     start_t = time.monotonic()
-    running = find_running_codex_exec_tasks(exclude_pids=exclude_pids)
+    ok, running, scan_err = _scan_running_codex_exec_tasks(exclude_pids=exclude_pids)
+    if not ok:
+        return {"drained": False, "waited_sec": 0.0, "running_tasks": [], "error": f"process_scan_failed: {scan_err}"}
     if not running:
         return {"drained": True, "waited_sec": 0.0, "running_tasks": []}
     if wait_timeout_sec <= 0:
@@ -1192,7 +1334,14 @@ def wait_for_codex_exec_drain(
             }
         sleep_for = min(poll_interval_sec, max(0.1, wait_timeout_sec - elapsed))
         time.sleep(sleep_for)
-        running = find_running_codex_exec_tasks(exclude_pids=exclude_pids)
+        ok, running, scan_err = _scan_running_codex_exec_tasks(exclude_pids=exclude_pids)
+        if not ok:
+            return {
+                "drained": False,
+                "waited_sec": round(time.monotonic() - start_t, 2),
+                "running_tasks": [],
+                "error": f"process_scan_failed: {scan_err}",
+            }
         if not running:
             return {
                 "drained": True,
@@ -1206,21 +1355,39 @@ def rank_codex_candidates(
     min_hourly_pct: int,
     min_weekly_pct: int,
     exclude_ids: Optional[List[str]] = None,
+    include_below_threshold: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Sort candidate Codex accounts balancing 5h availability and highest 7d reserve."""
+    """Filter and sort candidate Codex accounts balancing 5h availability, 7d reserve, cache freshness, and reset times."""
     excluded = set(exclude_ids or [])
-    cands = [a for a in accounts if a.get("id") and a["id"] not in excluded]
+    cands: List[Dict[str, Any]] = []
+    for a in accounts:
+        aid = a.get("id")
+        if not aid or aid in excluded:
+            continue
+        if a.get("status") != "available":
+            continue
+        hp = a.get("hourly_pct")
+        wp = a.get("weekly_pct")
+        if not include_below_threshold:
+            if not isinstance(hp, (int, float)) or not isinstance(wp, (int, float)):
+                continue
+            if hp < min_hourly_pct or wp < min_weekly_pct:
+                continue
+        cands.append(a)
 
-    def _sort_key(a: Dict[str, Any]) -> Tuple[int, int, int, float, float]:
-        avail = 1 if a.get("status") == "available" else 0
+    def _sort_key(a: Dict[str, Any]) -> Tuple[int, int, int, float, float, float]:
         hp = float(a.get("hourly_pct")) if isinstance(a.get("hourly_pct"), (int, float)) else -1.0
         wp = float(a.get("weekly_pct")) if isinstance(a.get("weekly_pct"), (int, float)) else -1.0
-        meets = 1 if (avail and hp >= min_hourly_pct and wp >= min_weekly_pct) else 0
-        # Bucket >=80% 5h as "full/abundant" so ties balance across highest 7d weekly reserve
+        meets = 1 if (hp >= min_hourly_pct and wp >= min_weekly_pct) else 0
+        age = a.get("age_sec")
+        fresh = 1 if (age is None or float(age) <= 600.0) else 0
         abundant_5h = 1 if hp >= 80.0 else 0
+        # Prefer earlier weekly reset slightly when weekly reserves are equal (use expiring quota first)
+        w_reset = a.get("weekly_reset_at")
+        reset_tie = -float(w_reset) if isinstance(w_reset, (int, float)) and w_reset > 0 else 0.0
         if abundant_5h:
-            return (avail, meets, abundant_5h, wp, hp)
-        return (avail, meets, abundant_5h, hp, wp)
+            return (meets, abundant_5h, fresh, wp, hp, reset_tie)
+        return (meets, abundant_5h, fresh, hp, wp, reset_tie)
 
     cands.sort(key=_sort_key, reverse=True)
     return cands
@@ -1254,41 +1421,52 @@ def switch_codex_account_via_cockpit(
     wait_running_sec: float = 180.0,
     force_while_running: bool = False,
 ) -> Dict[str, Any]:
-    """Switch the default Codex account using the official Cockpit CLI after draining active codex exec tasks."""
+    """Atomically drain active codex exec tasks and switch Codex account under cross-process lock."""
     cli = cli_path or resolve_cockpit_cli()
     if not cli:
         return {"ok": False, "error": "cockpit_cli_not_found"}
 
-    drain_info: Dict[str, Any] = {"drained": True, "waited_sec": 0.0, "running_tasks": []}
-    if not force_while_running:
-        drain_info = wait_for_codex_exec_drain(wait_timeout_sec=wait_running_sec)
-        if not drain_info.get("drained"):
+    with codex_switch_lock(timeout_sec=min(30.0, max(5.0, wait_running_sec))) as locked:
+        if not locked:
             return {
                 "ok": False,
                 "deferred": True,
-                "error": "deferred_due_to_running_codex_tasks",
+                "error": "deferred_switch_lock_busy",
                 "target_account_id": account_id,
-                "waited_sec": drain_info.get("waited_sec", 0.0),
-                "running_tasks": drain_info.get("running_tasks") or [],
             }
 
-    ok, res_obj, err = _run_cockpit_json(
-        cli, ["account", "switch", "codex", account_id, "--json"], timeout_sec=15.0
-    )
-    if not ok:
-        return {"ok": False, "error": err, "target_account_id": account_id}
+        drain_info: Dict[str, Any] = {"drained": True, "waited_sec": 0.0, "running_tasks": []}
+        if not force_while_running:
+            drain_info = wait_for_codex_exec_drain(wait_timeout_sec=wait_running_sec)
+            if not drain_info.get("drained"):
+                return {
+                    "ok": False,
+                    "deferred": True,
+                    "error": drain_info.get("error") or "deferred_due_to_running_codex_tasks",
+                    "target_account_id": account_id,
+                    "waited_sec": drain_info.get("waited_sec", 0.0),
+                    "running_tasks": drain_info.get("running_tasks") or [],
+                }
 
-    wait_cockpit_quiet(codex_home, rotation_wait_ms)
-    ok_v, st_obj, _ = _run_cockpit_json(cli, ["account", "codex-status", "--json"], timeout_sec=6.0)
-    verified_bound = str((st_obj or {}).get("boundAccountId") or "").strip() if ok_v and isinstance(st_obj, dict) else None
-    return {
-        "ok": True,
-        "target_account_id": account_id,
-        "verified_bound_id": verified_bound,
-        "verified": verified_bound == account_id,
-        "waited_for_running_sec": drain_info.get("waited_sec", 0.0),
-        "raw": res_obj,
-    }
+        ok, res_obj, err = _run_cockpit_json(
+            cli, ["account", "switch", "codex", account_id, "--json"], timeout_sec=15.0
+        )
+        if not ok:
+            return {"ok": False, "error": err, "target_account_id": account_id}
+
+        wait_cockpit_quiet(codex_home, rotation_wait_ms)
+        ok_v, st_obj, _ = _run_cockpit_json(cli, ["account", "codex-status", "--json"], timeout_sec=6.0)
+        verified_bound = str((st_obj or {}).get("boundAccountId") or "").strip() if ok_v and isinstance(st_obj, dict) else None
+        verified = bool(verified_bound and verified_bound == account_id)
+        return {
+            "ok": verified,
+            "error": None if verified else f"switch_verification_mismatch: bound={verified_bound}",
+            "target_account_id": account_id,
+            "verified_bound_id": verified_bound,
+            "verified": verified,
+            "waited_for_running_sec": drain_info.get("waited_sec", 0.0),
+            "raw": res_obj,
+        }
 
 
 def ensure_codex_quota_or_switch(
@@ -1307,8 +1485,11 @@ def ensure_codex_quota_or_switch(
     task_count: int = 1,
     wait_running_sec: float = 180.0,
     force_while_running: bool = False,
+    precheck_budget_sec: float = 20.0,
 ) -> Dict[str, Any]:
-    """Inspect current Codex quota, estimate sufficiency, wait for active tasks if needed, and pre-switch via Cockpit CLI."""
+    """Fast-path inspect current Codex quota (2 CLI calls), only enumerate candidates if switch is needed."""
+    start_t = time.monotonic()
+    deadline = start_t + max(5.0, float(precheck_budget_sec))
     threshold = estimate_codex_quota_threshold(
         preset=preset,
         effort=effort,
@@ -1322,34 +1503,31 @@ def ensure_codex_quota_or_switch(
     min_w = int(threshold["min_weekly_pct"])
     excluded = set(exclude_ids or [])
 
-    snap = get_codex_quota_snapshot(refresh_current=refresh, refresh_all=False)
-    if not snap.get("available"):
+    # Fast-path: check ONLY current bound account first (2 CLI calls instead of 2+N)
+    fast = get_current_codex_quota_fast(refresh=refresh)
+    if not fast.get("available"):
         return {
             "available": False,
             "switched": False,
             "sufficient": None,
             "threshold": threshold,
             "recommended_service_tier": "fast",
-            "error": snap.get("error"),
+            "quota_check_ms": round((time.monotonic() - start_t) * 1000.0, 1),
+            "error": fast.get("error"),
         }
 
-    cli = snap["cli"]
-    cur = snap.get("current")
+    cli = fast["cli"]
+    cur = fast.get("current")
 
     # Auto-refresh current account if cached data is stale (>180s) or borderline (< max(35, min_h + 15))
-    if cur and not refresh:
+    if cur and not refresh and time.monotonic() < deadline:
         cur_age = cur.get("age_sec")
         cur_h = cur.get("hourly_pct")
         is_stale = cur_age is None or cur_age > 180.0
         is_borderline = cur_h is None or cur_h < max(35, min_h + 15)
         if is_stale or is_borderline or force_switch:
-            ok_q, q_obj, _ = _run_cockpit_json(
-                cli, ["account", "quota", "codex", cur["id"], "--refresh", "--json"], timeout_sec=12.0
-            )
-            if ok_q and isinstance(q_obj, dict):
-                parsed = _parse_codex_quota_payload(q_obj)
-                cur.update(parsed)
-                cur["age_sec"] = 0.0
+            refreshed = _fetch_single_codex_quota(cli, cur["id"], refresh=True, meta=cur, is_current=True)
+            cur.update(refreshed)
 
     def _meets(acc: Optional[Dict[str, Any]]) -> bool:
         if not acc or acc.get("status") != "available":
@@ -1360,7 +1538,7 @@ def ensure_codex_quota_or_switch(
             return False
         return hp >= min_h and wp >= min_w
 
-    cur_id = cur["id"] if cur else snap.get("bound_account_id")
+    cur_id = cur["id"] if cur else fast.get("bound_account_id")
     sufficient_now = (not force_switch) and (cur_id not in excluded) and _meets(cur)
     active_summary = {
         "id": cur_id,
@@ -1372,6 +1550,7 @@ def ensure_codex_quota_or_switch(
 
     result: Dict[str, Any] = {
         "available": True,
+        "fast_path": True,
         "switched": False,
         "deferred": False,
         "sufficient": sufficient_now,
@@ -1379,13 +1558,26 @@ def ensure_codex_quota_or_switch(
         "from_account": dict(active_summary),
         "active_account": dict(active_summary),
         "recommended_service_tier": recommend_codex_service_tier(active_summary, task_count=task_count),
-        "accounts_count": len(snap.get("accounts") or []),
+        "quota_check_ms": round((time.monotonic() - start_t) * 1000.0, 1),
     }
 
     if sufficient_now or not auto_switch:
         return result
 
-    # Rank other candidate accounts balancing abundant 5h + highest 7d reserve, then verify via --refresh
+    # Current account insufficient -> enumerate remaining candidates in bounded parallel
+    result["fast_path"] = False
+    snap = get_codex_quota_snapshot(refresh_current=False, refresh_all=False, cli_path=cli)
+    if not snap.get("available"):
+        result["switch_error"] = snap.get("error")
+        result["quota_check_ms"] = round((time.monotonic() - start_t) * 1000.0, 1)
+        return result
+
+    # Enrich current email from full list if available
+    if snap.get("current") and snap["current"].get("email"):
+        result["from_account"]["email"] = snap["current"].get("email")
+        result["active_account"]["email"] = snap["current"].get("email")
+    result["accounts_count"] = len(snap.get("accounts") or [])
+
     excl_all = list(excluded)
     if cur_id:
         excl_all.append(str(cur_id))
@@ -1394,16 +1586,15 @@ def ensure_codex_quota_or_switch(
         min_hourly_pct=min_h,
         min_weekly_pct=min_w,
         exclude_ids=excl_all,
+        include_below_threshold=False,
     )
 
     chosen: Optional[Dict[str, Any]] = None
     for cand in candidates:
-        ok_q, q_obj, _ = _run_cockpit_json(
-            cli, ["account", "quota", "codex", cand["id"], "--refresh", "--json"], timeout_sec=12.0
-        )
-        if ok_q and isinstance(q_obj, dict):
-            cand.update(_parse_codex_quota_payload(q_obj))
-            cand["age_sec"] = 0.0
+        if time.monotonic() >= deadline:
+            break
+        refreshed = _fetch_single_codex_quota(cli, cand["id"], refresh=True, meta=cand, is_current=False)
+        cand.update(refreshed)
         if _meets(cand):
             chosen = cand
             break
@@ -1411,6 +1602,7 @@ def ensure_codex_quota_or_switch(
     if not chosen:
         result["switch_reason"] = "no_candidate_meets_threshold"
         result["recommended_service_tier"] = recommend_codex_service_tier(active_summary, task_count=task_count)
+        result["quota_check_ms"] = round((time.monotonic() - start_t) * 1000.0, 1)
         return result
 
     sw = switch_codex_account_via_cockpit(
@@ -1437,11 +1629,12 @@ def ensure_codex_quota_or_switch(
         result["recommended_service_tier"] = recommend_codex_service_tier(new_active, task_count=task_count)
     elif sw.get("deferred"):
         result["deferred"] = True
-        result["switch_reason"] = "deferred_due_to_running_codex_tasks"
+        result["switch_reason"] = sw.get("error") or "deferred_due_to_running_codex_tasks"
         result["waited_for_running_sec"] = sw.get("waited_sec", 0.0)
         result["running_tasks"] = sw.get("running_tasks") or []
     else:
         result["switch_error"] = sw.get("error")
+    result["quota_check_ms"] = round((time.monotonic() - start_t) * 1000.0, 1)
     return result
 
 

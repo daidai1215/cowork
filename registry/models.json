@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "lite": true,
-  "updated": "2026-12-14",
+  "updated": "2026-12-15",
   "subagent_tiers": {
     "calibrated_date": "2026-11-20",
     "recommended_research_tier": "flash",
@@ -110,5 +110,67 @@
     "best-aesthetic": "claude-opus-5-5",
     "best-prose": "gemini-4-carbon",
     "best-knowledge": "gemini-4-carbon"
+  },
+  "presets": {
+    "code": {
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "access_default": "read",
+      "read_only_mcp": true,
+      "prefix": "Output complete, production-ready code/unified diff and critical edge/concurrency invariants directly. Omit greetings, prompt restatements, or filler prose.",
+      "shell": false,
+      "full_cfg": false,
+      "tag": null
+    },
+    "math": {
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "access_default": "read",
+      "read_only_mcp": true,
+      "prefix": "Provide rigorous derivation, boundary/stability verification, and exact final closed-form or algorithmic conclusion. Omit greetings or filler prose.",
+      "shell": false,
+      "full_cfg": false,
+      "tag": null
+    },
+    "review": {
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "access_default": "read",
+      "read_only_mcp": true,
+      "prefix": "Return ONLY concrete defects in `[P0|P1|P2] file:line - root cause -> exact 1-sentence fix` format (<=500 words). Omit praise, recaps, or style nitpicks. If none, reply `NO_BLOCKERS`.",
+      "shell": false,
+      "full_cfg": false,
+      "tag": null
+    },
+    "ui": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "access_default": "read",
+      "read_only_mcp": true,
+      "prefix": "Review the final UI strictly for visual craft (layout, hierarchy, spacing, typography, color contrast). Output at most Top 5 concrete, high-impact visual fixes (<=500 words). Omit filler.",
+      "shell": false,
+      "full_cfg": false,
+      "tag": null
+    },
+    "office": {
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "access_default": "write",
+      "read_only_mcp": false,
+      "prefix": "Use native Office plugins/tools directly to produce or repair the document cleanly. Never hand-roll raw OOXML.",
+      "shell": true,
+      "full_cfg": true,
+      "tag": "office"
+    },
+    "image": {
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "access_default": "write",
+      "read_only_mcp": false,
+      "prefix": "Use native image generation to produce the requested asset cleanly.",
+      "shell": true,
+      "full_cfg": true,
+      "tag": "image_gen"
+    }
   }
 }
